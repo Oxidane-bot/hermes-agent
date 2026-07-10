@@ -198,12 +198,31 @@ def _effective_terminal_backend(config: dict) -> str:
 def _api_key_lines(show_keys: bool) -> list[str]:
     dotenv_keys = _dotenv_key_names()
     lines = []
+    tavily_dotenv_pool = any(
+        key in dotenv_keys
+        for key in ("TAVILY_API_KEY", "TAVILY_API_KEYS")
+    ) or any(
+        key.startswith("TAVILY_API_KEY_") and key[len("TAVILY_API_KEY_"):].isdigit()
+        for key in dotenv_keys
+    )
     for env_var, label in _API_KEYS:
         val = os.getenv(env_var, "")
         display = _redact(val) if show_keys and val else ("set" if val else "not set")
+        pool_summary = None
+        if label == "tavily":
+            try:
+                from plugins.web.tavily.provider import tavily_key_pool_summary
+
+                pool_summary = tavily_key_pool_summary()
+            except Exception:
+                pool_summary = None
+            if pool_summary:
+                display = pool_summary
+                if not tavily_dotenv_pool:
+                    display += " (shell only — not in .env; managed/desktop backend may not see it)"
         # Set in this shell but absent from ~/.hermes/.env: a managed backend loads .env, not the login
         # shell, so it likely can't see this key — flag it so support doesn't chase a phantom "configured".
-        if val and env_var not in dotenv_keys:
+        if val and env_var not in dotenv_keys and not (pool_summary and tavily_dotenv_pool):
             display += " (shell only — not in .env; managed/desktop backend may not see it)"
         # `hermes auth add openrouter` credentials live in the pool, not env — don't read "not set".
         # A credential added via `hermes auth add openrouter` lives in the credential pool, not as an env

@@ -3003,6 +3003,34 @@ def show_config():
     _section("API Keys")
     for env_key, name in _SHOW_CONFIG_API_KEYS:
         print(f"  {name:<14} {redact_key(get_env_value(env_key))}")
+    
+    # API Keys
+    print()
+    print(color("◆ API Keys", Colors.CYAN, Colors.BOLD))
+    
+    keys = [
+        ("OPENROUTER_API_KEY", "OpenRouter"),
+        ("VOICE_TOOLS_OPENAI_KEY", "OpenAI (STT/TTS)"),
+        ("EXA_API_KEY", "Exa"),
+        ("PARALLEL_API_KEY", "Parallel"),
+        ("FIRECRAWL_API_KEY", "Firecrawl"),
+        ("TAVILY_API_KEY", "Tavily"),
+        ("BROWSERBASE_API_KEY", "Browserbase"),
+        ("BROWSER_USE_API_KEY", "Browser Use"),
+        ("FAL_KEY", "FAL"),
+    ]
+    
+    for env_key, name in keys:
+        value = get_env_value(env_key)
+        display = redact_key(value)
+        if env_key == "TAVILY_API_KEY":
+            try:
+                from plugins.web.tavily.provider import tavily_key_pool_summary
+
+                display = tavily_key_pool_summary() or display
+            except Exception:
+                pass
+        print(f"  {name:<14} {display}")
     from hermes_cli.auth import get_anthropic_key
     print(f"  {'Anthropic':<14} {redact_key(get_anthropic_key())}")
 

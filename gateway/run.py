@@ -509,6 +509,13 @@ _TRANSIENT_NETWORK_ERROR_CLASS_NAMES = frozenset({
     "TimedOut", "NetworkError", "ReadError", "WriteError", "ConnectError", "ConnectTimeout",
     "ReadTimeout", "WriteTimeout", "PoolTimeout", "RemoteProtocolError", "ServerDisconnectedError",
     "ClientConnectorError", "ClientOSError"})
+def _heartbeat_should_send_replacement(edit_result: Any) -> bool:
+    """Return True when a heartbeat edit result should fall back to send()."""
+    if edit_result is None:
+        return True
+    if getattr(edit_result, "success", False):
+        return False
+    return not bool(getattr(edit_result, "retryable", False))
 
 
 def _is_transient_network_error(exc: BaseException) -> bool:

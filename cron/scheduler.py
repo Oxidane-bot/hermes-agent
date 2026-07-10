@@ -466,6 +466,21 @@ def _resolve_cron_disabled_toolsets(cfg: dict) -> list[str]:
     return disabled
 
 
+def _resolve_fallback_entry_api_key(entry: dict[str, Any]) -> str:
+    """Return an explicit API key for a configured fallback entry, if any."""
+    api_key = str(entry.get("api_key") or "").strip()
+    if api_key:
+        return api_key
+    for hint_key in ("key_env", "api_key_env"):
+        env_name = str(entry.get(hint_key) or "").strip()
+        if not env_name:
+            continue
+        value = os.getenv(env_name, "").strip()
+        if value:
+            return value
+    return ""
+
+
 def _merge_mcp_into_per_job_toolsets(per_job: list[str], cfg: dict) -> list[str]:
     """Layer enabled MCP servers onto a per-job ``enabled_toolsets`` allowlist (else a per-job list
     silently drops every MCP server). Mirrors ``_get_platform_tools``: ``no_mcp`` sentinel -> none

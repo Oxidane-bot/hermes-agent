@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 from typing import Any, Dict
+import os
+from typing import Any, Dict, List
 
 import pytest
 
@@ -157,17 +159,25 @@ class TestUnconfiguredErrorEnvelopeParity:
         _reset_for_tests()
 
     def _clear_web_creds(self, monkeypatch):
-        for k in (
+        keys = [
             "BRAVE_SEARCH_API_KEY",
             "SEARXNG_URL",
             "KEENABLE_API_KEY",
+            "TAVILY_API_KEY",
+            "TAVILY_API_KEYS",
             "EXA_API_KEY",
             "PARALLEL_API_KEY",
             "FIRECRAWL_API_KEY",
             "FIRECRAWL_API_URL",
             "FIRECRAWL_GATEWAY_URL",
             "TOOL_GATEWAY_DOMAIN",
-        ):
+        ]
+        keys.extend(
+            name
+            for name in list(os.environ)
+            if name.startswith("TAVILY_API_KEY_") and name.removeprefix("TAVILY_API_KEY_").isdigit()
+        )
+        for k in keys:
             monkeypatch.delenv(k, raising=False)
 
     def test_unconfigured_search_emits_top_level_error(self, monkeypatch):
@@ -350,6 +360,14 @@ class TestDispatchersTriggerPluginDiscovery:
             async def _allow_ssrf(_url: str) -> bool:
                 return True
             monkeypatch.setattr(web_tools, "async_is_safe_url", _allow_ssrf)
+
+            async def _safe_url(_url: str) -> bool:
+                return True
+
+            # This regression covers plugin discovery, not DNS/SSRF policy.
+            # Keep its URL fixture independent of resolver mappings in the
+            # test environment (for example, example.com → a reserved range).
+            monkeypatch.setattr(web_tools, "async_is_safe_url", _safe_url)
             # Sanity: registry IS empty before the tool call.
             assert web_search_registry.get_provider("firecrawl") is None
 
@@ -482,6 +500,64 @@ class TestDisabledPluginDiagnostic:
         # Unknown name is not a match
         assert _disabled_web_plugin_for("nope") is None
 
+    def test_disabled_web_plugin_for_normalizes_hyphens(self, monkeypatch):
+        from agent.web_search_registry import _disabled_web_plugin_for
+
+        self._patch_manager(monkeypatch, {
+            "web/brave_free": self._FakeLoaded(False, "disabled via config"),
+        })
+        # config name uses a hyphen; plugin key uses an underscore
+        assert _disabled_web_plugin_for("brave-free") == "web/brave_free"
+
+    def test_disabled_web_plugin_for_ignores_non_disabled_errors(self, monkeypatch):
+        from agent.web_search_registry import _disabled_web_plugin_for
+
+        self._patch_manager(monkeypatch, {
+            # a plugin that failed to import is NOT "disabled via config"
+            "web/exa": self._FakeLoaded(False, "ImportError: boom"),
+        })
+        assert _disabled_web_plugin_for("exa") is None
+
+    def test_extract_tool_reports_disabled_plugin(self, monkeypatch):
+        import asyncio
+
+        from tools import web_tools
+
+        restore = self._clear_registry()
+        try:
+            monkeypatch.setattr(web_tools, "_ensure_web_plugins_loaded", lambda: None)
+            monkeypatch.setattr(
+                web_tools, "_load_web_config",
+                lambda: {"extract_backend": "firecrawl"},
+            )
+            import agent.web_search_registry as wsr
+            monkeypatch.setattr(
+                wsr, "_read_config_key",
+                lambda *path: "firecrawl" if path == ("web", "extract_backend") else None,
+            )
+            self._patch_manager(monkeypatch, {
+                "web/firecrawl": self._FakeLoaded(False, "disabled via config"),
+            })
+
+            async def _safe_url(_url: str) -> bool:
+                return True
+
+            # Exercise the disabled-plugin diagnostic independently from the
+            # environment's DNS/SSRF policy.
+            monkeypatch.setattr(web_tools, "async_is_safe_url", _safe_url)
+            result = json.loads(
+                asyncio.new_event_loop().run_until_complete(
+                    web_tools.web_extract_tool(["https://example.com"])
+                )
+            )
+            err = result["error"]
+            assert "disabled" in err
+            assert "web/firecrawl" in err
+            assert "hermes plugins enable" in err
+            # Must NOT tell them to set extract_backend (already set)
+            assert "Set web.extract_backend to firecrawl" not in err
+        finally:
+            restore()
 
     def test_search_tool_reports_disabled_plugin(self, monkeypatch):
         from tools import web_tools
@@ -508,4 +584,3 @@ class TestDisabledPluginDiagnostic:
             assert "No web search provider configured" not in err
         finally:
             restore()
-
