@@ -32,7 +32,8 @@ from tools.transcription_audio import (
 from tools.transcription_local import (
     _get_idle_unload_seconds, _has_local_command, _join_confident_segments,
     _load_local_whisper_model, _looks_like_cuda_lib_error, _normalize_local_model,
-    _transcribe_local_command, _try_lazy_install_stt, build_local_transcribe_kwargs)
+    _transcribe_local_command, _try_lazy_install_stt, build_local_transcribe_kwargs,
+    _should_try_whisper_cpp, _transcribe_whisper_cpp, _local_backend_mode)
 # The ``_transcribe_<provider>`` handlers are looked up in this module's globals by _dispatch_stt_provider.
 from tools.transcription_cloud import (  # noqa: F401  (handlers dispatched via globals())
     _has_xai_stt_credentials, _resolve_openai_audio_client_config, _transcribe_deepinfra,
@@ -158,7 +159,14 @@ def _resolve_explicit_openai() -> str:
 
 
 def _detect_local_backend() -> Optional[str]:
-    """faster-whisper > local whisper CLI > lazy-installed faster-whisper; None when nothing local works."""
+    """whisper.cpp (Apple Silicon, when ready) > faster-whisper > local whisper CLI > lazy install."""
+    try:
+        _lc = (_load_stt_config().get("local") or {})
+        _lm = _normalize_local_model(_lc.get("model", DEFAULT_LOCAL_MODEL))
+        if _should_try_whisper_cpp(_lc, _lm):
+            return "local"
+    except Exception:  # noqa: BLE001 — detection must never break provider resolution
+        pass
     if _HAS_FASTER_WHISPER:
         return "local"
     return "local_command" if _has_local_command() else ("local" if _try_lazy_install_stt() else None)
@@ -341,12 +349,17 @@ def _replace_cached_model_on_cpu(model_name: str):
 def _transcribe_local(
     file_path: str, model_name: str, *, language: Optional[str] = None, prompt: Optional[str] = None
 ) -> Dict[str, Any]:
-    """Transcribe using faster-whisper (local, free)."""
+    """Transcribe locally: whisper.cpp (Metal) when selected/available, else faster-whisper."""
+    stt_config = _load_stt_config()
+    local_cfg = stt_config.get("local") or {}
+    if _should_try_whisper_cpp(local_cfg, _normalize_local_model(model_name)):
+        result = _transcribe_whisper_cpp(file_path, _normalize_local_model(model_name), local_cfg)
+        if result.get("success") or _local_backend_mode(local_cfg) == "whisper_cpp":
+            return result
+        logger.warning("whisper.cpp transcription failed, falling back to faster-whisper: %s", result.get("error"))
     if not _HAS_FASTER_WHISPER and not _try_lazy_install_stt():
         return _error_result("faster-whisper not installed")
     try:
-        stt_config = _load_stt_config()
-        local_cfg = stt_config.get("local") or {}
         # Reset the idle timer BEFORE loading so a long in-flight transcription isn't counted as idle.
         _touch_transcription_time()
         model = _get_or_load_local_model(model_name, local_cfg)
