@@ -1,211 +1,202 @@
-"""
-Web Search Provider ABC
-=======================
+"""Web Search Provider ABC.
 
-Defines the pluggable-backend interface for web search and content extraction.
-Providers register instances via ``PluginContext.register_web_search_provider()``;
-the active one (selected via ``web.search_backend`` / ``web.extract_backend`` /
-``web.backend`` in ``config.yaml``) services every ``web_search`` /
-``web_extract`` tool call.
+The single plugin-facing surface every web provider (brave-free, ddgs, searxng,
+exa, parallel, tavily, keenable, firecrawl) implements; registered via
+``PluginContext.register_web_search_provider()`` and selected by
+``web.search_backend`` / ``web.extract_backend`` / ``web.backend``.
 
-Providers live in ``<repo>/plugins/web/<name>/`` (built-in, auto-loaded as
-``kind: backend``) or ``~/.hermes/plugins/web/<name>/`` (user, opt-in via
-``plugins.enabled``).
+Response shapes (legacy contract, the tool wrapper does not translate)::
 
-This ABC is the SINGLE plugin-facing surface for web providers — every
-provider in the tree (brave-free, ddgs, searxng, exa, parallel, tavily,
-firecrawl) implements it. The legacy in-tree ``tools.web_providers.base``
-ABCs were deleted in PR #25182 along with the per-vendor inline helpers
-in ``tools/web_tools.py``; the response-shape contract documented below
-is preserved bit-for-bit so the tool wrapper does not have to translate.
-
-Response shape (preserved from the legacy contract):
-
-Search results::
-
-    {
-        "success": True,
-        "data": {
-            "web": [
-                {"title": str, "url": str, "description": str, "position": int},
-                ...
-            ]
-        }
-    }
-
-Extract results::
-
-    {
-        "success": True,
-        "data": [
-            {"url": str, "title": str, "content": str,
-             "raw_content": str, "metadata": dict},
-            ...
-        ]
-    }
-
-On failure (either capability)::
-
-    {"success": False, "error": str}
+    search:  {"success": True, "data": {"web": [{"title", "url", "description", "position"}, ...]}}
+    extract: {"success": True, "data": [{"url", "title", "content", "raw_content", "metadata"}, ...]}
+    failure: {"success": False, "error": str}
 """
 
 from __future__ import annotations
 
 import abc
+import json
 import os
-from typing import Any, Dict, List, Optional
+import re
+import threading
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List
+
+from agent.provider_base import ProviderBase
 
 
 def get_provider_env(name: str) -> str:
-    """Config-aware env lookup for web providers.
+    """Config-aware env lookup (``os.environ`` first, then ``~/.hermes/.env``) so
+    credentials set through the config layer are visible in gateway sessions /
+    delegate children / subprocess runs. Stripped value, or ``""`` when unset.
 
-    Resolves *name* via :func:`hermes_cli.config.get_env_value` (checks
-    ``os.environ`` first, then ``~/.hermes/.env``) so credentials set
-    through Hermes' config layer are visible even when they were never
-    exported into the process environment — gateway sessions, delegate
-    children, and subprocess agent runs (issue #40190). Falls back to a
-    bare ``os.getenv`` when the config module is unavailable (stripped
-    installs, early import contexts).
-
-    Returns the stripped value, or ``""`` when unset.
+    Falls back to a bare ``os.getenv`` when the config module is unavailable (stripped installs, early
+    import contexts). See #40190. Never when a profile secret scope is bound: a scoped miss means the
+    served profile has no key, and ``os.environ`` holds the LAUNCH profile's — a routed profile without
+    an Exa/Parallel key must be refused, not search on another profile's key.
     """
-    val: Optional[str] = None
     try:
         from hermes_cli.config import get_env_value
 
         val = get_env_value(name)
-    except Exception:  # noqa: BLE001 — config layer optional here
+    except Exception as exc:
+        try:
+            from agent.secret_scope import UnscopedSecretError
+        except ImportError:
+            UnscopedSecretError = ()  # type: ignore[assignment,misc]
+        if isinstance(exc, UnscopedSecretError):
+            raise
         val = None
-    if val is None:
+    scope_bound, multiplex_active = _secret_scope_state()
+    if val is None and multiplex_active and not scope_bound:
+        from agent.secret_scope import UnscopedSecretError
+
+        raise UnscopedSecretError(name, f"get_provider_env({name!r}) called with no active profile scope")
+    if val is None and not scope_bound:
         val = os.getenv(name, "")
     return (val or "").strip()
 
 
-# ---------------------------------------------------------------------------
-# ABC
-# ---------------------------------------------------------------------------
+def _secret_scope_state() -> tuple[bool, bool]:
+    try:
+        from agent.secret_scope import current_secret_scope, is_multiplex_active
+    except Exception:
+        return False, False
+    return current_secret_scope() is not None, is_multiplex_active()
 
 
-class WebSearchProvider(abc.ABC):
-    """Abstract base class for a web search/extract backend.
+@dataclass(frozen=True)
+class ProviderKeyPool:
+    keys: tuple[str, ...] = field(repr=False)
+    uses_pool: bool = False
 
-    Subclasses must implement :meth:`is_available` and at least one of
-    :meth:`search` / :meth:`extract`. The :meth:`supports_search` /
-    :meth:`supports_extract` capability flags let the registry route each
-    tool call to the right provider, and let multi-capability providers
-    (Firecrawl, Tavily, Exa, …) advertise multiple capabilities from a
-    single class.
-    """
+    def summary(self) -> str:
+        """Report pool presence without displaying any part of a credential."""
+        if not self.keys or not self.uses_pool:
+            return ""
+        count = len(self.keys)
+        return f"set (pool: {count} {'key' if count == 1 else 'keys'})"
 
-    @property
-    @abc.abstractmethod
-    def name(self) -> str:
-        """Stable short identifier used in ``web.search_backend`` /
-        ``web.extract_backend`` / ``web.backend`` config keys.
 
-        Lowercase, no spaces; hyphens permitted to preserve existing
-        user-visible names. Examples: ``brave-free``, ``ddgs``,
-        ``searxng``, ``firecrawl``.
-        """
+def _routed_provider_env() -> Mapping[str, str] | None:
+    from agent.secret_scope import (
+        build_profile_secret_scope, current_secret_scope, is_multiplex_active,
+        override_names_routed_home, serves_routed_profile,
+    )
+    from hermes_constants import get_hermes_home
 
-    @property
-    def display_name(self) -> str:
-        """Human-readable label shown in ``hermes tools``. Defaults to ``name``."""
-        return self.name
+    if not serves_routed_profile():
+        return None
+    scope = current_secret_scope()
+    if scope is not None:
+        return scope
+    if not is_multiplex_active() and override_names_routed_home():
+        return build_profile_secret_scope(get_hermes_home())
+    # The normal reader handles a launch body and refuses an unscoped multiplex read.
+    return None
+
+
+def get_profile_provider_env(name: str) -> str:
+    """Read an env value from the routed profile or the regular provider resolver."""
+    routed = _routed_provider_env()
+    return routed.get(name, "").strip() if routed is not None else get_provider_env(name)
+
+
+def is_numbered_provider_key(name: str, key_env: str) -> bool:
+    prefix = f"{key_env}_"
+    number = name.removeprefix(prefix)
+    return name.startswith(prefix) and number.isascii() and number.isdecimal()
+
+
+def _split_provider_keys(raw: str) -> list[str]:
+    if raw.startswith("["):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, list):
+            return [item.strip() for item in parsed if isinstance(item, str) and item.strip()]
+    return [item for item in re.split(r"[\s,;]+", raw) if item]
+
+
+def get_provider_key_pool(key_env: str) -> ProviderKeyPool:
+    """Resolve a primary key, its plural alias and numbered aliases in that order."""
+    from agent.secret_scope import current_secret_scope, is_multiplex_active
+    from hermes_cli.config import load_env
+
+    routed = _routed_provider_env()
+    if routed is not None:
+        names = routed.keys()
+
+        def read(name: str) -> str:
+            return routed.get(name, "").strip()
+    else:
+        names = load_env().keys() | (current_secret_scope() or {}).keys()
+        if not is_multiplex_active():
+            names = names | os.environ.keys()
+        read = get_provider_env
+
+    # Compare normalized decimal strings to support high suffixes without an integer conversion limit.
+    def number_order(name: str) -> tuple[int, str, str]:
+        digits = name.rsplit("_", 1)[1].lstrip("0")
+        return len(digits), digits, name
+
+    primary = _split_provider_keys(read(key_env))
+    numbered = sorted((name for name in names if is_numbered_provider_key(name, key_env)), key=number_order)
+    aliases = [key for name in (f"{key_env}S", *numbered)
+               for key in _split_provider_keys(read(name))]
+    keys = tuple(dict.fromkeys((*primary, *aliases)))
+    return ProviderKeyPool(keys, bool(aliases) or len(keys) > 1)
+
+
+@contextmanager
+def provider_state_lock(path: Path) -> Iterator[None]:
+    """Serialize a provider's state-file update with other processes serving the same home."""
+    # Use the same POSIX/Windows advisory lock as auth.json and .env.
+    from hermes_cli.auth import _file_lock
+
+    with _file_lock(path.with_suffix(".lock"), threading.local(), 5.0, "Timed out locking web provider state"):
+        yield
+
+
+class WebSearchProvider(ProviderBase):
+    """Abstract base class for a web search/extract backend: implement :meth:`is_available`
+    and at least one of :meth:`search` / :meth:`extract`; the ``supports_*`` flags route each capability."""
 
     @abc.abstractmethod
     def is_available(self) -> bool:
-        """Return True when this provider can service calls.
-
-        Typically a cheap check (env var present, optional Python dep
-        importable, instance URL set). Must NOT make network calls — this
-        runs at tool-registration time and on every ``hermes tools`` paint.
-        """
+        """True when this provider can service calls. Cheap check only (env var, importable
+        dep, instance URL) — NO network; runs at tool registration and on every ``hermes tools`` paint."""
 
     def supports_search(self) -> bool:
-        """Return True if this provider implements :meth:`search`."""
+        """True if this provider implements :meth:`search`."""
         return True
 
-    def supports_extract(self) -> bool:
-        """Return True if this provider implements :meth:`extract`.
-
-        Both sync and async :meth:`extract` implementations are valid — the
-        dispatcher detects coroutine functions via
-        :func:`inspect.iscoroutinefunction` and awaits as needed. Sync
-        implementations that perform blocking I/O (HTTP, SDK calls) should
-        ideally wrap in :func:`asyncio.to_thread` at the call site; small
-        providers can keep their sync shape and let the dispatcher handle
-        threading.
-        """
+    def is_keyless_available(self) -> bool:
+        """True when this provider can serve calls WITHOUT credentials (public anonymous
+        free tiers such as Exa / Parallel MCP); used only when NO provider is configured or
+        keyed. Must never make :meth:`is_available` True, or the legacy preference walk would
+        route keyed users onto a higher-priority backend's free tier. Cheap, no network."""
         return False
 
-    def search(self, query: str, limit: int = 5) -> Dict[str, Any]:
-        """Execute a web search.
+    def supports_extract(self) -> bool:
+        """True if this provider implements :meth:`extract` (sync or ``async def`` —
+        the dispatcher awaits coroutine functions)."""
+        return False
 
-        Override when :meth:`supports_search` returns True. The default
-        raises NotImplementedError; callers should gate on
-        :meth:`supports_search` before calling.
-        """
+    def search(self, query: str, limit: int = 5) -> dict[str, Any]:
+        """Execute a web search. Callers gate on :meth:`supports_search`."""
         raise NotImplementedError(
             f"{self.name} does not support search (override supports_search)"
         )
 
-    def extract(self, urls: List[str], **kwargs: Any) -> Any:
-        """Extract content from one or more URLs.
-
-        Override when :meth:`supports_extract` returns True. The default
-        raises NotImplementedError; callers should gate on
-        :meth:`supports_extract` before calling.
-
-        Return shape: a list of result dicts matching what the legacy
-        :func:`tools.web_tools.web_extract_tool` post-processing pipeline
-        expects::
-
-            [
-                {
-                    "url": str,
-                    "title": str,
-                    "content": str,
-                    "raw_content": str,
-                    "metadata": dict,           # optional
-                    "error": str,               # optional, only on per-URL failure
-                },
-                ...
-            ]
-
-        Implementations MAY be ``async def`` — the dispatcher detects
-        coroutines via :func:`inspect.iscoroutinefunction` and awaits.
-
-        ``kwargs`` may carry forward-compat fields (``format``, ``include_raw``,
-        ``max_chars``) — implementations should ignore unknown keys.
-        """
+    def extract(self, urls: list[str], **kwargs: Any) -> Any:
+        """Extract content from URLs (callers gate on :meth:`supports_extract`); may be ``async def``.
+        Returns ``[{"url", "title", "content", "raw_content", "metadata"?, "error"?}, ...]`` (``error``
+        only on per-URL failure). Ignore unknown ``kwargs`` (``format``, ``include_raw``, ``max_chars``)."""
         raise NotImplementedError(
             f"{self.name} does not support extract (override supports_extract)"
         )
-
-    def get_setup_schema(self) -> Dict[str, Any]:
-        """Return provider metadata for the ``hermes tools`` picker.
-
-        Used by ``hermes_cli/tools_config.py`` to inject this provider as a
-        row in the Web Search / Web Extract picker. Shape::
-
-            {
-                "name": "Brave Search (Free)",
-                "badge": "free",
-                "tag": "No paid tier needed — uses Brave's free API.",
-                "env_vars": [
-                    {"key": "BRAVE_SEARCH_API_KEY",
-                     "prompt": "Brave Search API key",
-                     "url": "https://brave.com/search/api/"},
-                ],
-            }
-
-        Default: minimal entry derived from ``display_name``. Override to
-        expose API key prompts, badges, and instance URL fields.
-        """
-        return {
-            "name": self.display_name,
-            "badge": "",
-            "tag": "",
-            "env_vars": [],
-        }

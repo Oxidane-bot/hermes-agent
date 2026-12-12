@@ -12,6 +12,8 @@ missing on Desktop). The dump now flags that mismatch.
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 
 def _api_key_line(out: str, label: str) -> str:
     for line in out.splitlines():
@@ -41,29 +43,12 @@ def test_dump_flags_shell_only_key_not_in_dotenv(monkeypatch, capsys, tmp_path):
     assert ".env" in line
 
 
-def test_dump_does_not_flag_key_present_in_dotenv(monkeypatch, capsys, tmp_path):
-    from hermes_cli import dump
-    from hermes_cli.config import get_hermes_home
-
-    monkeypatch.setattr(dump, "get_project_root", lambda: tmp_path / "noproject")
-
-    home = get_hermes_home()
-    home.mkdir(parents=True, exist_ok=True)
-    (home / ".env").write_text("FIRECRAWL_API_KEY=fc-in-dotenv\n")
-    monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-in-dotenv")
-
-    dump.run_dump(SimpleNamespace(show_keys=False))
-
-    line = _api_key_line(capsys.readouterr().out, "firecrawl")
-    assert "set" in line
-    assert "shell only" not in line
-
-
 def test_dump_leaves_unset_key_untouched(monkeypatch, capsys, tmp_path):
     from hermes_cli import dump
     from hermes_cli.config import get_hermes_home
 
     monkeypatch.setattr(dump, "get_project_root", lambda: tmp_path / "noproject")
+    monkeypatch.delenv("KEENABLE_API_KEY", raising=False)
     monkeypatch.delenv("TAVILY_API_KEY", raising=False)
 
     home = get_hermes_home()
@@ -72,30 +57,30 @@ def test_dump_leaves_unset_key_untouched(monkeypatch, capsys, tmp_path):
 
     dump.run_dump(SimpleNamespace(show_keys=False))
 
-    line = _api_key_line(capsys.readouterr().out, "tavily")
+    line = _api_key_line(capsys.readouterr().out, "keenable")
     assert "not set" in line
     assert "shell only" not in line
 
 
-def test_dump_reports_tavily_numbered_pool_without_key_value(
-    monkeypatch, capsys, tmp_path
-):
-    from hermes_cli import dump
-    from hermes_cli.config import get_hermes_home
+@pytest.mark.parametrize("in_dotenv", [False, True])
+def test_tavily_pool_diagnostics_report_only_the_count(monkeypatch, capsys, tmp_path, in_dotenv):
+    from hermes_cli import config_show, dump, status_auth
 
-    sentinel = "TAVILY_NUMBERED_SECRET_DO_NOT_PRINT"
-    monkeypatch.setattr(dump, "get_project_root", lambda: tmp_path / "noproject")
-    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    secret = "TAVILY_POOL_VALUE_MUST_STAY_PRIVATE"
+    alias = "TAVILY_API_KEY_51"
+    if in_dotenv:
+        (tmp_path / ".env").write_text(f"{alias}={secret}\n")
+    else:
+        monkeypatch.setenv(alias, secret)
 
-    home = get_hermes_home()
-    home.mkdir(parents=True, exist_ok=True)
-    (home / ".env").write_text(f"TAVILY_API_KEY_1={sentinel}\n")
+    dump_line = _api_key_line("\n".join(dump._api_key_lines(show_keys=True)), "tavily")
+    assert "set (pool: 1 key)" in dump_line
+    assert ("shell only" in dump_line) is not in_dotenv
+    assert secret not in dump_line
 
-    dump.run_dump(SimpleNamespace(show_keys=False))
-
-    output = capsys.readouterr().out
-    line = _api_key_line(output, "tavily")
-    assert "set" in line
-    assert "pool" in line
-    assert "1 key" in line
-    assert sentinel not in output
+    config_show.show_config()
+    status_auth._render_api_keys(None)
+    rows = [line for line in capsys.readouterr().out.splitlines() if "Tavily" in line]
+    assert len(rows) == 2
+    assert all("set (pool: 1 key)" in row and secret not in row for row in rows)

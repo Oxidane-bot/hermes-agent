@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react'
-import { useLocation, useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router'
 
 import { type CommandCenterSection } from '@/app/command-center'
 import {
@@ -10,12 +10,15 @@ import {
   NEW_CHAT_ROUTE,
   STARMAP_ROUTE
 } from '@/app/routes'
+import { commandCenterRedirectTarget } from '@/app/settings/command-center-redirect'
+import { usePortalShell } from '@/store/shell-variant'
 
 const SECTIONS = ['sessions', 'system', 'usage'] as const
 
 export function useOverlayRouting() {
   const location = useLocation()
   const navigate = useNavigate()
+  const portal = usePortalShell()
 
   const currentView = appViewForPath(location.pathname)
   const settingsOpen = currentView === 'settings'
@@ -24,6 +27,7 @@ export function useOverlayRouting() {
   const starmapOpen = currentView === 'starmap'
   const cronOpen = currentView === 'cron'
   const profilesOpen = currentView === 'profiles'
+  const webhooksOpen = currentView === 'webhooks'
   const chatOpen = currentView === 'chat'
   const overlayOpen = isOverlayView(currentView)
 
@@ -31,6 +35,7 @@ export function useOverlayRouting() {
   // so closing them returns there instead of bouncing to /.
   const returnPathRef = useRef(NEW_CHAT_ROUTE)
 
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
     if (!overlayOpen) {
       returnPathRef.current = `${location.pathname}${location.search}${location.hash}`
@@ -43,9 +48,22 @@ export function useOverlayRouting() {
   )
 
   const openCommandCenterSection = useCallback(
-    (section: CommandCenterSection) => navigate(`${COMMAND_CENTER_ROUTE}?section=${section}`),
-    [navigate]
+    (section: CommandCenterSection) => {
+      // The redesign has no Command Center: its panels live in Settings (and Sessions → Chats).
+      if (portal) {
+        void navigate(commandCenterRedirectTarget(`?section=${section}`))
+
+        return
+      }
+
+      void navigate(`${COMMAND_CENTER_ROUTE}?section=${section}`)
+    },
+    [navigate, portal]
   )
+
+  const resetOverlayReturnRoute = useCallback(() => {
+    returnPathRef.current = NEW_CHAT_ROUTE
+  }, [])
 
   const closeOverlayToPreviousRoute = useCallback(
     () => navigate(returnPathRef.current || NEW_CHAT_ROUTE, { replace: true }),
@@ -75,8 +93,10 @@ export function useOverlayRouting() {
     openCommandCenterSection,
     openStarmap,
     profilesOpen,
+    resetOverlayReturnRoute,
     settingsOpen,
     starmapOpen,
-    toggleCommandCenter
+    toggleCommandCenter,
+    webhooksOpen
   }
 }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
+from plugins.platforms.telegram import local_proxy_rotation
 from plugins.platforms.telegram.local_proxy_rotation import (
     CandidatePolicy,
     CandidateResult,
@@ -220,6 +221,25 @@ class TestCliContract:
         assert args.selector == "telegram"
         assert args.skip_name == ["DIRECT"]
         assert args.include_regex == "node"
+
+    @pytest.mark.parametrize("override_log_path", [False, True])
+    def test_watch_resolves_log_path(self, monkeypatch, tmp_path, override_log_path):
+        profile_home = tmp_path / "profiles" / "secondary"
+        monkeypatch.setenv("HERMES_HOME", str(profile_home))
+        client = FakeClient({"name": "telegram"})
+        monkeypatch.setattr(local_proxy_rotation, "_make_client", lambda _args: client)
+        watch_calls = []
+        monkeypatch.setattr(local_proxy_rotation, "watch_gateway_log", lambda **kwargs: watch_calls.append(kwargs))
+
+        args = ["--controller-url", "http://127.0.0.1:9090", "--selector", "telegram", "watch", "--dry-run"]
+        expected = profile_home / "logs" / "gateway.log"
+        if override_log_path:
+            expected = tmp_path / "other-gateway.log"
+            args.extend(["--log-path", str(expected)])
+
+        assert local_proxy_rotation.main(args) == 0
+        assert [call["log_path"] for call in watch_calls] == [expected]
+        assert watch_calls[0]["client"] is client
 
     def test_client_redacts_controller_credentials_for_display(self):
         client = ClashClient("http://user:pass@127.0.0.1:9090?secret=token", secret="controller-secret")

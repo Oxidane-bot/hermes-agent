@@ -19,10 +19,12 @@ from pathlib import Path
 import re
 import sys
 import time
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar, overload
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import httpx
+
+from hermes_constants import get_hermes_home
 
 LOG = logging.getLogger(__name__)
 
@@ -33,7 +35,6 @@ DEFAULT_TRIGGER_ERRORS = 2
 DEFAULT_COOLDOWN_SECONDS = 30 * 60
 DEFAULT_MAX_CANDIDATES = 3
 DEFAULT_RECENT_FAILURE_TTL = 15 * 60
-DEFAULT_LOG_PATH = Path.home() / ".hermes/logs/gateway.log"
 
 DEFAULT_SKIP_NAMES = frozenset({"DIRECT"})
 
@@ -324,7 +325,7 @@ def measure_candidates(
         try:
             delay_ms = client.delay(name, test_url, timeout_ms)
             results.append(CandidateResult(name=name, delay_ms=delay_ms))
-        except Exception as exc:  # noqa: BLE001 - continue scanning remaining candidates.
+        except Exception as exc:  # health: allow BLE001 -- a failed probe must leave other candidates eligible.
             results.append(CandidateResult(name=name, delay_ms=None, error=str(exc)))
     results.sort(key=lambda item: (item.delay_ms is None, item.delay_ms if item.delay_ms is not None else 10**9, item.name))
     return results
@@ -404,9 +405,21 @@ def _candidate_to_dict(candidate: CandidateResult) -> dict[str, Any]:
     return asdict(candidate)
 
 
+_Namespace = TypeVar("_Namespace")
+
+
 class _Parser(argparse.ArgumentParser):
-    def parse_args(self, args: Sequence[str] | None = None, namespace: argparse.Namespace | None = None) -> argparse.Namespace:
-        parsed = super().parse_args(args, namespace)
+    @overload
+    def parse_args(self, args: Iterable[str] | None = None, namespace: None = None) -> argparse.Namespace: ...
+
+    @overload
+    def parse_args(self, args: Iterable[str] | None, namespace: _Namespace) -> _Namespace: ...
+
+    @overload
+    def parse_args(self, *, namespace: _Namespace) -> _Namespace: ...
+
+    def parse_args(self, args: Iterable[str] | None = None, namespace: _Namespace | None = None) -> argparse.Namespace | _Namespace:
+        parsed = super().parse_args(args) if namespace is None else super().parse_args(args, namespace)
         if not getattr(parsed, "controller_url", None):
             self.error("--controller-url is required")
         if not getattr(parsed, "selector", None):
@@ -455,7 +468,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     watch = subparsers.add_parser("watch", help="Tail a gateway log and rotate after repeated Telegram network failures.")
     _add_common_args(watch, suppress_defaults=True)
-    watch.add_argument("--log-path", default=str(DEFAULT_LOG_PATH))
+    watch.add_argument("--log-path", help="Gateway log path (defaults to logs/gateway.log in the active Hermes home)")
     watch.add_argument("--trigger-errors", type=int, default=DEFAULT_TRIGGER_ERRORS)
     watch.add_argument("--cooldown-seconds", type=int, default=DEFAULT_COOLDOWN_SECONDS)
     watch.add_argument("--yes", action="store_true", help="Allow non-interactive switching from watch mode")
@@ -592,7 +605,7 @@ def watch_gateway_log(
 ) -> None:
     state = LogWatchState()
     log_path = log_path.expanduser()
-    with log_path.open("r", encoding="utf-8", errors="replace") as handle:
+    with log_path.open("r", encoding="utf-8-sig", errors="replace") as handle:
         handle.seek(0, os.SEEK_END)
         LOG.info("Watching %s for Telegram network errors", log_path)
         while True:
@@ -619,13 +632,14 @@ def watch_gateway_log(
                     max_candidates=max_candidates,
                 )
                 LOG.warning("Telegram proxy rotation result: %s", _result_to_dict(result))
-            except Exception as exc:  # noqa: BLE001 - watcher should stay alive.
+            except Exception as exc:
                 LOG.exception("Telegram proxy rotation failed: %s", exc)
 
 
 def _cmd_watch(args: argparse.Namespace) -> int:
+    log_path = Path(args.log_path) if args.log_path is not None else get_hermes_home() / "logs" / "gateway.log"
     watch_gateway_log(
-        log_path=Path(args.log_path),
+        log_path=log_path,
         client=_make_client(args),
         selector_name=args.selector,
         policy=_policy_from_args(args),
