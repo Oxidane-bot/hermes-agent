@@ -9,7 +9,10 @@ the only WARNING came from the fallback provider complaining about a model it ne
 import logging
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from agent.auxiliary_client import call_llm
+from approval.smart import _smart_approve
 
 class _Timeout(Exception):
     pass
@@ -47,3 +50,16 @@ def test_title_timeout_hits_the_provider_once_and_names_the_deadline(caplog):
     assert "http://100.121.173.79:11434/v1" in timed_out[0]
     assert "auxiliary.title_generation.timeout" in timed_out[0]
     assert not any("connection error on" in m for m in warnings), warnings
+
+
+@pytest.mark.parametrize("initial_blip", [False, True])
+def test_approval_timeout_escalates_without_repeating_the_same_wait(initial_blip):
+    primary = MagicMock()
+    primary.base_url = "http://127.0.0.1:11434/v1"
+    failures = [ConnectionResetError("Connection reset by peer")] if initial_blip else []
+    failures.extend(_Timeout("Request timed out.") for _ in range(3))
+    primary.chat.completions.create.side_effect = failures
+    routes = _route_patches(primary)
+    with routes[0], routes[1], routes[2], routes[3], routes[4], patch("agent.auxiliary_client.time.sleep"):
+        assert _smart_approve("git status", "read project status") == "escalate"
+    assert primary.chat.completions.create.call_count == (2 if initial_blip else 1)

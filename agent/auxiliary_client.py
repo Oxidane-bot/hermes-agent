@@ -3262,14 +3262,10 @@ def _without_reasoning_fields(kwargs: dict) -> Optional[dict]:
     return retry_kwargs if changed else None
 
 
-# Tasks on a user-visible critical path (compression blocks resuming an oversized session; vision
-# stalls the serialised turn queue). A same-provider retry after a full-budget timeout costs another
-# whole ``timeout`` window, so they skip straight to fallback; fast blips still retry.
-# Fast blips (a streaming-close or a 5xx) still retry, since those are cheap. See issue #54465 for the
-# compression case. Title generation joins them because its retries multiplied the user's
-# ``auxiliary.title_generation.timeout`` (~4x: three full windows plus backoff) on a slow local
-# model, and the auto-title thread outlived the deadline the user thought they had set (#89445, #66251).
-_TIMEOUT_NO_RETRY_TASKS = frozenset({"compression", "vision", "title_generation"})
+# Repeating a full timeout blocks the turn (compression, vision, approval) or leaves
+# a title worker running past its deadline. Keep retries for short transient errors
+# and allow other providers to take over after a timeout (#54465, #89445, #66251).
+_TIMEOUT_NO_RETRY_TASKS = frozenset({"compression", "vision", "title_generation", "approval"})
 
 
 def _should_skip_same_provider_retry(task: Optional[str], failure: aux_errors.Failure) -> bool:
@@ -7976,7 +7972,7 @@ def _call_llm_impl(
             if exc is None:
                 return resp
             failure = _primary_failure(req, exc)
-            if not aux_errors.same_provider_retry(failure.verdict):
+            if not _should_retry_same_provider(task, failure, ""):
                 break
 
     def _perform(step: _LadderStep) -> Any:
