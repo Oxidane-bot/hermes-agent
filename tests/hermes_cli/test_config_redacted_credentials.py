@@ -87,6 +87,50 @@ def test_save_env_value_keeps_real_and_non_credential_values(home):
     assert env["TELEGRAM_ALLOWED_USERS"] == "***"
 
 
+@pytest.mark.parametrize("key", ["TAVILY_API_KEYS", "TAVILY_API_KEY_17"])
+def test_tavily_pool_alias_config_lifecycle_masks_credentials(home, capsys, key):
+    from hermes_cli.config import get_config_value, load_env, set_config_value, unset_config_value
+
+    old = "fixture-stale-credential-123456"
+    value = "fixture-pool-credential-abcdef"
+    config_path = home / "config.yaml"
+    config_path.write_text(yaml.safe_dump({key: old}), encoding="utf-8")
+    get_config_value(key, as_json=True)
+    assert old not in capsys.readouterr().out
+
+    set_config_value(key, value)
+    assert load_env()[key] == value
+    assert key not in yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    for as_json in (False, True):
+        get_config_value(key, as_json=as_json)
+        assert value not in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        set_config_value(key, "***")
+    assert load_env()[key] == value
+
+    config_path.write_text(yaml.safe_dump({key: old}), encoding="utf-8")
+    unset_config_value(key)
+    assert key not in load_env()
+    assert key not in yaml.safe_load(config_path.read_text(encoding="utf-8"))
+
+
+def test_tavily_legacy_yaml_list_values_are_masked(home, capsys):
+    from hermes_cli.config import get_config_value
+    from hermes_cli.config_secret_display import redact_config_value
+
+    values = ["fixture-pool-one-abcdef", "fixture-pool-two-abcdef"]
+    config = {"TAVILY_API_KEYS": values}
+    (home / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    for as_json in (False, True):
+        get_config_value("TAVILY_API_KEYS", as_json=as_json)
+        captured = capsys.readouterr().out
+        assert all(value not in captured for value in values)
+    assert all(value not in str(redact_config_value(config)) for value in values)
+    get_config_value("TAVILY_API_KEYS", as_json=True, raw=True)
+    assert values[0] in capsys.readouterr().out
+
+
 def test_save_config_refuses_mask_on_nested_credential(home):
     from hermes_cli.config import read_raw_config, save_config
     from hermes_cli.config_backend import ConfigValueError

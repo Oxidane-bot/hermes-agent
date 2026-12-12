@@ -6,6 +6,7 @@ Split out of ``hermes_cli.config``; config names are read through the module at 
 
 from typing import Any, Dict
 
+from agent.web_search_provider import get_provider_key_pool
 from hermes_cli import config as _cfg
 from hermes_cli import managed_scope
 from hermes_cli.colors import Colors, color
@@ -183,7 +184,12 @@ def show_config():
 
     _section("API Keys")
     for env_key, name in _SHOW_CONFIG_API_KEYS:
-        print(f"  {name:<14} {_cfg.redact_key(_cfg.get_env_value(env_key))}")
+        if env_key == "TAVILY_API_KEY":
+            pool = get_provider_key_pool(env_key)
+            display = pool.summary() or _cfg.redact_key(next(iter(pool.keys), None))
+        else:
+            display = _cfg.redact_key(_cfg.get_env_value(env_key))
+        print(f"  {name:<14} {display}")
     from hermes_cli.auth import get_anthropic_key
     print(f"  {'Anthropic':<14} {_cfg.redact_key(get_anthropic_key())}")
 

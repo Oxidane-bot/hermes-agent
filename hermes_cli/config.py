@@ -48,7 +48,7 @@ from hermes_cli.config_set_scalars import _SCALAR_WORDS, _coerce_float, _coerce_
 from hermes_cli.config_issues import ConfigIssue, _issue
 from hermes_cli.config_env_refs import _env_ref_lookup, one_override_scope_per_read, process_env_key
 from hermes_cli.config_credential_values import (
-    _check_non_ascii_credential, normalize_env_value_for_write, refuse_redacted_config_credentials)
+    _check_non_ascii_credential, is_tavily_pool_alias, normalize_env_value_for_write, refuse_redacted_config_credentials)
 from hermes_cli.config_backend import (
     ConfigWriteError, config_cache_version, config_destination, config_exists,
     get_config_backend, probe_config_readable, read_config_doc, refuse_ignored_write,
@@ -597,7 +597,7 @@ from hermes_cli.personality import (
 
 from hermes_cli.config_version_stamp import (
     check_config_version, newer_stamp_message, note_first_stamp, read_config_version_stamp, stamp_missing_config)
-from hermes_cli.config_secret_display import _maskable_secret_text, redact_config_value
+from hermes_cli.config_secret_display import redact_config_entry, redact_config_value
 
 
 # ---- Config Migration System ----
@@ -2529,6 +2529,8 @@ def reload_env() -> int:
     from hermes_cli.env_loader import _reapply_terminal_config_bridge, disown_launch_value, dotenv_unreadable, launch_supplied, publish_env_changes
     env_vars, before = {process_env_key(key): value for key, value in load_env().items()}, dict(os.environ)
     known = set() if dotenv_unreadable(get_env_path()) else set(OPTIONAL_ENV_VARS) | _EXTRA_ENV_KEYS | loaded_plugin_env()
+    if known:
+        known.update(key for key in before if is_tavily_pool_alias(key))
     dropped = {key for key in set(map(process_env_key, known)) - env_vars.keys()  # keep launch-only / launch-supplied keys
                if key in before and not is_launch_only_env_key(key) and not launch_supplied(key)}
     staged = {key: value for key, value in before.items() if key not in dropped}
@@ -2590,31 +2592,6 @@ def redact_key(key: str) -> str:
     """Redact an API key for display."""
     from agent.redact import mask_secret
     return mask_secret(key, empty=color("(not set)", Colors.DIM))
-
-
-# Key names (case-insensitive, exact match) whose VALUE is a credential and must be masked
-# before printing any config dict. Exact-match so ``token_count`` / ``secret_santa`` stay visible.
-# Bare ``auth`` is deliberately absent: ``mcp_servers.<s>.auth: oauth`` is a documented mode enum.
-_SECRET_CONFIG_KEYS = frozenset({
-    "api_key", "apikey", "key", "token", "access_token", "refresh_token", "id_token",
-    "secret", "client_secret", "password", "passwd", "authorization",
-    "private_key", "bearer", "jwt"})
-# Env-map shapes (``mcp_servers.<s>.env.FOO_API_KEY``, ``FAL_KEY``, ``AWS_SECRET_ACCESS_KEY``) and
-# the suffixes ``_is_env_config_key`` routes to .env. Suffix-only so ``token_count`` stays visible.
-_SECRET_CONFIG_KEY_SUFFIXES = ("_api_key", "_token", "_secret", "_password", "_key", "_access_key")
-# .env-routed keys are credentials by default; these suffixes name the non-secret exceptions
-# (``TERMINAL_SSH_HOST``, ``TOOL_GATEWAY_URL``, ``BROWSERBASE_PROJECT_ID``).
-_NON_SECRET_KEY_SUFFIXES = ("_url", "_host", "_user", "_id", "_domain", "_scheme")
-_ENV_PLACEHOLDER_RE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
-
-
-def _is_secret_config_key(key: str) -> bool:
-    """Whether the LAST segment of a config key names a credential value. Header names
-    (``mcp_servers.<s>.headers.X-API-Key``) are folded to snake_case before matching."""
-    leaf = key.rsplit(".", 1)[-1].lower().replace("-", "_")
-    if _is_env_config_key(key):
-        return not leaf.endswith(_NON_SECRET_KEY_SUFFIXES)
-    return leaf in _SECRET_CONFIG_KEYS or leaf.endswith(_SECRET_CONFIG_KEY_SUFFIXES)
 
 
 def edit_config():
@@ -3166,13 +3143,9 @@ def get_config_value(key: str, *, as_json: bool = False, raw: bool = False):
     if value is _MISSING:
         _exit_invalid(f"Config key not set: {key}")
 
-    from agent.redact import _redact_enabled, mask_secret
+    from agent.redact import _redact_enabled
     if not raw and _redact_enabled():
-        if text := _maskable_secret_text(value):
-            if _is_secret_config_key(key) and not _ENV_PLACEHOLDER_RE.match(text):
-                value = mask_secret(text)
-        else:
-            value = redact_config_value(value)
+        value = redact_config_entry(key, value)
 
     print(_format_config_get_value(value, as_json=as_json), flush=True)
 

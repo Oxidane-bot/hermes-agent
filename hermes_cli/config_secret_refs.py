@@ -335,7 +335,7 @@ def masked_display_value(key: str, value: Any) -> Any:
     credential-shaped, e.g. ``model.api_key`` (lowercase, so it misses the .env routing). A
     ``${VAR}`` reference is not a secret and is shown as is. A mapping or list value gets its nested
     credential keys masked, as ``config get`` does."""
-    from hermes_cli.config import _is_secret_config_key
+    from hermes_cli.config_credential_values import _is_secret_config_key
     from hermes_cli.config_secret_display import _maskable_secret_text, redact_config_value
     if not (text := _maskable_secret_text(value)):
         return redact_config_value(value)

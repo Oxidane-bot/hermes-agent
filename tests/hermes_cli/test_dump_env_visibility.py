@@ -12,6 +12,8 @@ missing on Desktop). The dump now flags that mismatch.
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 
 def _api_key_line(out: str, label: str) -> str:
     for line in out.splitlines():
@@ -58,3 +60,27 @@ def test_dump_leaves_unset_key_untouched(monkeypatch, capsys, tmp_path):
     line = _api_key_line(capsys.readouterr().out, "keenable")
     assert "not set" in line
     assert "shell only" not in line
+
+
+@pytest.mark.parametrize("in_dotenv", [False, True])
+def test_tavily_pool_diagnostics_report_only_the_count(monkeypatch, capsys, tmp_path, in_dotenv):
+    from hermes_cli import config_show, dump, status_auth
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    secret = "TAVILY_POOL_VALUE_MUST_STAY_PRIVATE"
+    alias = "TAVILY_API_KEY_51"
+    if in_dotenv:
+        (tmp_path / ".env").write_text(f"{alias}={secret}\n")
+    else:
+        monkeypatch.setenv(alias, secret)
+
+    dump_line = _api_key_line("\n".join(dump._api_key_lines(show_keys=True)), "tavily")
+    assert "set (pool: 1 key)" in dump_line
+    assert ("shell only" in dump_line) is not in_dotenv
+    assert secret not in dump_line
+
+    config_show.show_config()
+    status_auth._render_api_keys(None)
+    rows = [line for line in capsys.readouterr().out.splitlines() if "Tavily" in line]
+    assert len(rows) == 2
+    assert all("set (pool: 1 key)" in row and secret not in row for row in rows)

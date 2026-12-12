@@ -13,6 +13,7 @@ import json
 import logging
 import os
 from typing import Any, List, Optional, overload
+from agent.web_search_provider import get_provider_key_pool
 # Per-vendor client cache slots; plugins read/write these via tools.web_tools (tests reset them to None).
 _firecrawl_client = _firecrawl_client_config = _parallel_client = _async_parallel_client = _exa_client = None
 
@@ -50,6 +51,10 @@ def _env_value(name: str) -> str:
 
 def _has_env(name: str) -> bool:
     return bool(_env_value(name))
+
+
+def _has_tavily_keys() -> bool:
+    return bool(get_provider_key_pool("TAVILY_API_KEY").keys)
 
 
 def _load_web_config() -> dict:
@@ -120,7 +125,7 @@ def _autodetect_backend() -> Optional[str]:
     probe (a Nous OAuth token's tier may not grant web access; the gateway then fails at runtime with no
     fallback). Free tiers trail paid."""
     backend_candidates = (
-        ("tavily", _has_env("TAVILY_API_KEY")), ("perplexity", _has_env("PERPLEXITY_API_KEY")),
+        ("tavily", _has_tavily_keys()), ("perplexity", _has_env("PERPLEXITY_API_KEY")),
         ("exa", _has_env("EXA_API_KEY")),
         ("parallel", _has_env("PARALLEL_API_KEY")), ("keenable", _has_env("KEENABLE_API_KEY")),
         ("firecrawl", _has_env("FIRECRAWL_API_KEY") or _has_env("FIRECRAWL_API_URL")),
@@ -218,7 +223,7 @@ _BUILTIN_AVAILABILITY = {
     "parallel": lambda: _has_env("PARALLEL_API_KEY"),
     "keenable": lambda: _has_env("KEENABLE_API_KEY"),
     "firecrawl": lambda: check_firecrawl_api_key(),
-    "tavily": lambda: _has_env("TAVILY_API_KEY")
+    "tavily": lambda: _has_tavily_keys()
     or any(_configured_backend(k) == "tavily" for k in ("backend", "search_backend", "extract_backend")),
     "perplexity": lambda: _has_env("PERPLEXITY_API_KEY") or _managed_web_search(),
     "searxng": lambda: _has_env("SEARXNG_URL"),
@@ -255,7 +260,8 @@ def _web_requires_env() -> list[str]:
     on ``managed_nous_tools_enabled()`` cost a synchronous portal HTTP refresh at every CLI startup.
     Contract: set var -> tool sees it; extras are harmless for the not-logged-in."""
     return [
-        "EXA_API_KEY", "PARALLEL_API_KEY", "TAVILY_API_KEY", "PERPLEXITY_API_KEY", "KEENABLE_API_KEY", "FIRECRAWL_API_KEY",
+        "EXA_API_KEY", "PARALLEL_API_KEY", "TAVILY_API_KEY", "TAVILY_API_KEYS", "TAVILY_API_KEY_1",
+        "PERPLEXITY_API_KEY", "KEENABLE_API_KEY", "FIRECRAWL_API_KEY",
         "FIRECRAWL_API_URL", "FIRECRAWL_GATEWAY_URL", "PERPLEXITY_GATEWAY_URL", "TOOL_GATEWAY_DOMAIN", "TOOL_GATEWAY_SCHEME",
         "TOOL_GATEWAY_USER_TOKEN",
     ]

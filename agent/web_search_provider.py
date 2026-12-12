@@ -15,7 +15,14 @@ Response shapes (legacy contract, the tool wrapper does not translate)::
 from __future__ import annotations
 
 import abc
+import json
 import os
+import re
+import threading
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List
 
 from agent.provider_base import ProviderBase
@@ -59,6 +66,100 @@ def _secret_scope_state() -> tuple[bool, bool]:
     except Exception:
         return False, False
     return current_secret_scope() is not None, is_multiplex_active()
+
+
+@dataclass(frozen=True)
+class ProviderKeyPool:
+    keys: tuple[str, ...] = field(repr=False)
+    uses_pool: bool = False
+
+    def summary(self) -> str:
+        """Report pool presence without displaying any part of a credential."""
+        if not self.keys or not self.uses_pool:
+            return ""
+        count = len(self.keys)
+        return f"set (pool: {count} {'key' if count == 1 else 'keys'})"
+
+
+def _routed_provider_env() -> Mapping[str, str] | None:
+    from agent.secret_scope import (
+        build_profile_secret_scope, current_secret_scope, is_multiplex_active,
+        override_names_routed_home, serves_routed_profile,
+    )
+    from hermes_constants import get_hermes_home
+
+    if not serves_routed_profile():
+        return None
+    scope = current_secret_scope()
+    if scope is not None:
+        return scope
+    if not is_multiplex_active() and override_names_routed_home():
+        return build_profile_secret_scope(get_hermes_home())
+    # The normal reader handles a launch body and refuses an unscoped multiplex read.
+    return None
+
+
+def get_profile_provider_env(name: str) -> str:
+    """Read an env value from the routed profile or the regular provider resolver."""
+    routed = _routed_provider_env()
+    return routed.get(name, "").strip() if routed is not None else get_provider_env(name)
+
+
+def is_numbered_provider_key(name: str, key_env: str) -> bool:
+    prefix = f"{key_env}_"
+    number = name.removeprefix(prefix)
+    return name.startswith(prefix) and number.isascii() and number.isdecimal()
+
+
+def _split_provider_keys(raw: str) -> list[str]:
+    if raw.startswith("["):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, list):
+            return [item.strip() for item in parsed if isinstance(item, str) and item.strip()]
+    return [item for item in re.split(r"[\s,;]+", raw) if item]
+
+
+def get_provider_key_pool(key_env: str) -> ProviderKeyPool:
+    """Resolve a primary key, its plural alias and numbered aliases in that order."""
+    from agent.secret_scope import current_secret_scope, is_multiplex_active
+    from hermes_cli.config import load_env
+
+    routed = _routed_provider_env()
+    if routed is not None:
+        names = routed.keys()
+
+        def read(name: str) -> str:
+            return routed.get(name, "").strip()
+    else:
+        names = load_env().keys() | (current_secret_scope() or {}).keys()
+        if not is_multiplex_active():
+            names = names | os.environ.keys()
+        read = get_provider_env
+
+    # Compare normalized decimal strings to support high suffixes without an integer conversion limit.
+    def number_order(name: str) -> tuple[int, str, str]:
+        digits = name.rsplit("_", 1)[1].lstrip("0")
+        return len(digits), digits, name
+
+    primary = _split_provider_keys(read(key_env))
+    numbered = sorted((name for name in names if is_numbered_provider_key(name, key_env)), key=number_order)
+    aliases = [key for name in (f"{key_env}S", *numbered)
+               for key in _split_provider_keys(read(name))]
+    keys = tuple(dict.fromkeys((*primary, *aliases)))
+    return ProviderKeyPool(keys, bool(aliases) or len(keys) > 1)
+
+
+@contextmanager
+def provider_state_lock(path: Path) -> Iterator[None]:
+    """Serialize a provider's state-file update with other processes serving the same home."""
+    # Use the same POSIX/Windows advisory lock as auth.json and .env.
+    from hermes_cli.auth import _file_lock
+
+    with _file_lock(path.with_suffix(".lock"), threading.local(), 5.0, "Timed out locking web provider state"):
+        yield
 
 
 class WebSearchProvider(ProviderBase):

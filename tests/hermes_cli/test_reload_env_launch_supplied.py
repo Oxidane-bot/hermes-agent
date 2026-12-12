@@ -62,3 +62,24 @@ def test_reload_drops_a_deleted_line_the_launch_env_inherited_from_a_parent_load
 
     assert "OPENAI_API_KEY" not in os.environ
     assert os.environ.get("API_SERVER_KEY") == "from-docker-run-e"
+
+
+def test_reload_drops_deleted_tavily_aliases_and_keeps_launch_keys(monkeypatch):
+    from agent.web_search_provider import get_provider_key_pool
+
+    monkeypatch.setattr(env_loader, "_LAUNCH_ENVIRON", None, raising=False)
+    monkeypatch.setattr(env_loader, "_LOADED_DOTENV_KEYS", set())
+    monkeypatch.setenv("TAVILY_API_KEY_2", "fixture-launch-key")
+    env_path = get_env_path()
+    env_path.write_text("TAVILY_API_KEYS=fixture-plural\nTAVILY_API_KEY_17=fixture-numbered\n", encoding="utf-8")
+    env_loader.load_hermes_dotenv(hermes_home=env_path.parent)
+    assert get_provider_key_pool("TAVILY_API_KEY").keys == (
+        "fixture-plural", "fixture-launch-key", "fixture-numbered",
+    )
+
+    env_path.write_text("", encoding="utf-8")
+    reload_env()
+
+    assert "TAVILY_API_KEYS" not in os.environ
+    assert "TAVILY_API_KEY_17" not in os.environ
+    assert get_provider_key_pool("TAVILY_API_KEY").keys == ("fixture-launch-key",)

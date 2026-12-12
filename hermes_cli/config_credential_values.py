@@ -16,6 +16,17 @@ from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from hermes_cli.config_defaults import OPTIONAL_ENV_VARS
 
+# Exact names and suffixes preserve settings such as token_count and secret_santa.
+# Bare auth is a mode enum in mcp_servers.<server>.auth.
+_SECRET_CONFIG_KEYS = frozenset({
+    "api_key", "apikey", "key", "token", "access_token", "refresh_token", "id_token",
+    "secret", "client_secret", "password", "passwd", "authorization",
+    "private_key", "bearer", "jwt", "tavily_api_keys"})
+_SECRET_CONFIG_KEY_SUFFIXES = ("_api_key", "_token", "_secret", "_password", "_key", "_access_key")
+# These settings share credential-style environment routing without carrying secret values.
+_NON_SECRET_KEY_SUFFIXES = ("_url", "_host", "_user", "_id", "_domain", "_scheme")
+_TAVILY_POOL_ALIAS_RE = re.compile(r"tavily_api_keys|tavily_api_key_[0-9]+")
+
 # ``mask_secret`` (``sk-p...7890``, ``_mask_token``'s ``sk-pro...WXYZ``: a short head, ``...``,
 # then exactly four tail chars) and hand-truncated previews of it (``sk-...``).
 _ELLIPSIS_MASK_RE = re.compile(r"\S{0,8}(?:\.\.\.|…)(?:\S{4})?")
@@ -115,9 +126,26 @@ def _is_mask_write_back(key: str, value: Any, stored: Iterable[Any]) -> bool:
     return bool(candidate) and any(candidate in _masks_of(old) for old in olds)
 
 
-def _is_credential_env_name(key: str) -> bool:
-    from hermes_cli.config import OPTIONAL_ENV_VARS, _is_secret_config_key
+def is_tavily_pool_alias(key: str) -> bool:
+    """Recognize the plural and numbered Tavily environment names."""
+    return _TAVILY_POOL_ALIAS_RE.fullmatch(key.lower()) is not None
 
+
+def _is_secret_config_key(key: str) -> bool:
+    """Check the last key segment, normalizing header names such as X-API-Key."""
+    from hermes_cli.config import _is_env_config_key
+
+    leaf = key.rsplit(".", 1)[-1].lower().replace("-", "_")
+    if _is_env_config_key(key):
+        return not leaf.endswith(_NON_SECRET_KEY_SUFFIXES)
+    return (
+        leaf in _SECRET_CONFIG_KEYS
+        or leaf.endswith(_SECRET_CONFIG_KEY_SUFFIXES)
+        or is_tavily_pool_alias(leaf)
+    )
+
+
+def _is_credential_env_name(key: str) -> bool:
     meta = OPTIONAL_ENV_VARS.get(key.upper())
     return _is_secret_config_key(key) or (isinstance(meta, dict) and meta.get("password") is True)
 
@@ -158,8 +186,6 @@ def _credential_leaves(doc: Any, path: tuple[str, ...] = (),
                        where: tuple[str, ...] = ()) -> Iterator[tuple[str, tuple[str, ...], Any]]:
     """Yield ``(display_path, location, value)`` for each scalar credential leaf, where
     ``location`` replaces list indexes with the entry's identity."""
-    from hermes_cli.config import _is_secret_config_key
-
     if isinstance(doc, dict):
         items = ((str(k), str(k), v) for k, v in doc.items())
     elif isinstance(doc, list):

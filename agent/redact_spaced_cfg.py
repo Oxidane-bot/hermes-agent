@@ -21,6 +21,24 @@ _IDENTIFIER_PATH_RE = re.compile(r"[A-Za-z_$][\w$]*+(?:\.[A-Za-z_$][\w$]*+)*+")
 
 
 @functools.cache
+def _tavily_env_pattern() -> re.Pattern[str]:
+    from agent.redact import _LINE_NUMBER_GUTTER
+
+    return re.compile(
+        rf"(^[ \t]*{_LINE_NUMBER_GUTTER}(?:export[ \t]+)?TAVILY_API_KEY(?:S|_[0-9]+)?[ \t]*=[ \t]*)(?=\S)"
+        r"(?:\"(?:\\[\s\S]|[^\"\\])*\"[^\r\n]*|'[^']*'[^\r\n]*|[^\r\n]+)",
+        re.MULTILINE,
+    )
+
+
+def redact_tavily_env_assignments(text: str) -> str:
+    """Mask entire Tavily env values, which can be JSON arrays or whitespace-delimited lists."""
+    if "TAVILY_API_KEY" not in text:
+        return text
+    return _tavily_env_pattern().sub(r"\1«redacted-secret»", text)
+
+
+@functools.cache
 def _patterns() -> tuple["re.Pattern[str]", ...]:
     from agent.redact import _LINE_NUMBER_GUTTER
 

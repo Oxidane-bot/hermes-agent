@@ -4,6 +4,7 @@ module object so tests that monkeypatch that module keep working."""
 
 from datetime import datetime, timezone, UTC
 
+from agent.web_search_provider import get_provider_key_pool
 from hermes_cli.auth import AuthError
 from hermes_cli.nous_account import (
     format_nous_portal_entitlement_message, get_nous_portal_account_info)
@@ -94,6 +95,11 @@ def _render_api_keys(ctx):
     from hermes_cli.auth import get_anthropic_key
     # Anthropic uses the dedicated lookup (it also resolves OAuth tokens).
     for name, env_ref in (*_API_KEYS.items(), ("Anthropic", get_anthropic_key)):
+        if env_ref == "TAVILY_API_KEY":
+            pool = get_provider_key_pool(env_ref)
+            display = pool.summary() or config.redact_key(next(iter(pool.keys), None))
+            _status._row(name, bool(pool.keys), display)
+            continue
         value = env_ref() if callable(env_ref) else _status._first_env_value(env_ref)
         pool_env = "ANTHROPIC_API_KEY" if callable(env_ref) else env_ref
         if not value and pool_holds_credential_for(pool_env):

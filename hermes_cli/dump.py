@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from agent.secret_scope import serves_routed_profile
+from agent.web_search_provider import get_provider_key_pool, is_numbered_provider_key
 from hermes_cli.config import get_hermes_home, get_env_path, get_project_root, load_config
 from hermes_cli.credential_presence import pool_holds_credential_for
 from hermes_cli.env_loader import load_hermes_dotenv
@@ -258,6 +260,16 @@ def _api_key_lines(show_keys: bool) -> list[str]:
     dotenv_keys = _dotenv_key_names()
     lines = []
     for env_var, label in _API_KEYS:
+        if env_var == "TAVILY_API_KEY":
+            pool = get_provider_key_pool(env_var)
+            val = next(iter(pool.keys), "")
+            display = pool.summary() or (_redact(val) if show_keys and val else ("set" if val else "not set"))
+            has_dotenv_key = any(name in (env_var, f"{env_var}S") or is_numbered_provider_key(name, env_var)
+                                 for name in dotenv_keys)
+            if val and not has_dotenv_key and not serves_routed_profile():
+                display += " (shell only — not in .env; managed/desktop backend may not see it)"
+            lines.append(f"  {label:<20} {display}")
+            continue
         val = os.getenv(env_var, "")
         display = _redact(val) if show_keys and val else ("set" if val else "not set")
         # Set in this shell but absent from ~/.hermes/.env: a managed backend loads .env, not the login

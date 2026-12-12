@@ -11,6 +11,11 @@ Coverage:
 import json
 import os
 import asyncio
+from datetime import UTC, datetime
+from email.utils import formatdate
+from hashlib import sha256
+
+import httpx
 import pytest
 from unittest.mock import patch, MagicMock
 
@@ -23,6 +28,169 @@ def _ok_response(payload=None):
     mock_response.json.return_value = payload if payload is not None else {"results": []}
     mock_response.text = json.dumps(mock_response.json.return_value)
     return mock_response
+
+
+@pytest.fixture
+def tavily_post():
+    from plugins.web.tavily import provider
+
+    with patch.object(provider.httpx, "post", return_value=httpx.Response(200, json={"results": []})) as post:
+        yield post
+
+
+def _bearer_keys(post):
+    return [call.kwargs["headers"].get("Authorization") for call in post.call_args_list]
+
+
+def test_pool_priority_and_dedup(tmp_path, monkeypatch, tavily_post):
+    from plugins.web.tavily.provider import TavilyWebSearchProvider
+    from tools.web_tools import _get_backend
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / ".env").write_text("TAVILY_API_KEY_2=second\nTAVILY_API_KEY_40=last\n")
+    monkeypatch.setenv("TAVILY_API_KEY", "first ; listed\nfirst")
+    monkeypatch.setenv("TAVILY_API_KEYS", '["listed", "plural"]')
+    monkeypatch.setenv("TAVILY_API_KEY_10", "tenth")
+    tavily_post.side_effect = [httpx.Response(503)] * 5 + [httpx.Response(200, json={"results": []})]
+
+    assert _get_backend() == "tavily"
+    assert TavilyWebSearchProvider().search("query")["success"]
+    assert _bearer_keys(tavily_post) == [f"Bearer {key}" for key in ("first", "listed", "plural", "second", "tenth", "last")]
+    assert not (tmp_path / "rate_limits" / "tavily_keys.json").exists()
+
+
+@pytest.mark.parametrize(("header", "seconds"), [("Infinity", 300), ("99999999", 86400), ("http-date", 120)])
+def test_quota_cooldown_persists_and_expires(header, seconds, tmp_path, monkeypatch, tavily_post):
+    from agent import retry_utils
+    from plugins.web.tavily import provider
+
+    now = 1_800_000_000.0
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("TAVILY_API_KEYS", "limited-key,spare-key")
+    monkeypatch.setattr(provider.time, "time", lambda: now)
+    if header == "http-date":
+        header = formatdate(now + 120, usegmt=True)
+        clock = MagicMock(wraps=datetime)
+        clock.now.return_value = datetime.fromtimestamp(now, UTC)
+        monkeypatch.setattr(retry_utils, "datetime", clock)
+    ok = httpx.Response(200, json={"results": []})
+    tavily_post.side_effect = [httpx.Response(429, headers={"Retry-After": header}), ok, ok, ok]
+
+    assert provider.TavilyWebSearchProvider().search("query")["success"]
+    state_text = (tmp_path / "rate_limits" / "tavily_keys.json").read_text()
+    fingerprint = sha256(b"limited-key").hexdigest()[:16]
+    assert json.loads(state_text)["keys"][fingerprint]["cooldown_until"] == now + seconds
+    assert "limited-key" not in state_text and "spare-key" not in state_text
+    assert provider.TavilyWebSearchProvider().search("query")["success"]
+    now += seconds
+    assert provider.TavilyWebSearchProvider().search("query")["success"]
+    assert _bearer_keys(tavily_post) == ["Bearer limited-key", "Bearer spare-key", "Bearer spare-key", "Bearer limited-key"]
+
+
+def test_request_error_keeps_safe_detail_without_rotating(tmp_path, monkeypatch, tavily_post, caplog):
+    from plugins.web.tavily.provider import TavilyWebSearchProvider
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("TAVILY_API_KEYS", "first-secret,second-secret")
+    tavily_post.return_value = httpx.Response(400, text="Invalid query with first-secret and second-secret")
+
+    result = TavilyWebSearchProvider().search("query")
+
+    tavily_post.assert_called_once()
+    assert not result["success"] and "Invalid query" in result["error"]
+    for secret in ("first-secret", "second-secret"):
+        assert secret not in result["error"] and secret not in caplog.text
+    assert not (tmp_path / "rate_limits" / "tavily_keys.json").exists()
+
+
+def test_extract_rotates_on_quota_detail_and_masks_vendor_failure(monkeypatch, tavily_post):
+    from plugins.web.tavily.provider import TavilyWebSearchProvider
+
+    url = "https://example.invalid/page"
+    monkeypatch.setenv("TAVILY_API_KEYS", "first-secret,second-secret")
+    tavily_post.side_effect = [
+        httpx.Response(400, json={"detail": "Quota exhausted"}),
+        httpx.Response(200, json={"failed_results": [{"url": url, "error": "Could not fetch with second-secret"}]}),
+    ]
+
+    failure, = TavilyWebSearchProvider().extract([url])
+
+    assert _bearer_keys(tavily_post) == ["Bearer first-secret", "Bearer second-secret"]
+    assert failure["url"] == url
+    assert failure["error"] == "Could not fetch with [redacted]"
+
+
+def test_routed_profiles_isolate_aliases_base_url_and_cooldowns(tmp_path, monkeypatch, tavily_post):
+    from agent.runtime_scope import bind_profile_scope
+    from agent.secret_scope import set_multiplex_context, reset_multiplex_context
+    from plugins.web.tavily.provider import TavilyWebSearchProvider
+    from tools.web_tools import _autodetect_backend
+
+    monkeypatch.setenv("TAVILY_API_KEY", "launch-key")
+    monkeypatch.setenv("TAVILY_API_KEY_900", "launch-alias")
+    monkeypatch.setenv("TAVILY_BASE_URL", "https://launch.invalid")
+    homes = [tmp_path / name for name in ("a", "b", "empty")]
+    for home in homes:
+        home.mkdir()
+    for home in homes[:2]:
+        (home / ".env").write_text(f"TAVILY_API_KEY_51=shared-test-key\nTAVILY_BASE_URL=https://{home.name}.invalid\n")
+
+    provider = TavilyWebSearchProvider()
+    tavily_post.side_effect = [httpx.Response(401), httpx.Response(200, json={"results": []}), httpx.Response(200, json={"results": []})]
+    multiplex = set_multiplex_context(True)
+    try:
+        with bind_profile_scope(homes[0]):
+            assert _autodetect_backend() == "tavily"
+            assert not provider.search("query")["success"]
+            assert "cooling down" in provider.search("query")["error"]
+        with bind_profile_scope(homes[1]):
+            assert provider.search("query")["success"]
+        with bind_profile_scope(homes[2]):
+            assert _autodetect_backend() != "tavily"
+            assert not provider.is_available()
+            assert provider.search("query")["success"]
+    finally:
+        reset_multiplex_context(multiplex)
+
+    assert _bearer_keys(tavily_post) == ["Bearer shared-test-key", "Bearer shared-test-key", None]
+    assert [call.args[0] for call in tavily_post.call_args_list] == [
+        "https://a.invalid/search", "https://b.invalid/search", "https://api.tavily.com/search",
+    ]
+    assert (homes[0] / "rate_limits" / "tavily_keys.json").is_file()
+    assert not (homes[1] / "rate_limits" / "tavily_keys.json").exists()
+
+
+def test_explicit_free_tier_never_sends_pool_credentials(monkeypatch, tavily_post):
+    from plugins.web.tavily.provider import TavilyWebSearchProvider
+
+    monkeypatch.setenv("TAVILY_API_KEYS", "first-secret,second-secret")
+    monkeypatch.setattr("plugins.web.keyless_mcp.provider_tier", lambda _: "free")
+
+    assert TavilyWebSearchProvider().search("query")["success"]
+    tavily_post.assert_called_once()
+    assert tavily_post.call_args.kwargs["headers"]["X-Tavily-Access-Mode"] == "keyless"
+    assert "Authorization" not in tavily_post.call_args.kwargs["headers"]
+    assert "api_key" not in tavily_post.call_args.kwargs["json"]
+
+
+def test_invalid_base_url_never_receives_pool_credentials(monkeypatch, tavily_post):
+    from plugins.web.tavily.provider import TavilyWebSearchProvider
+
+    monkeypatch.setenv("TAVILY_API_KEY_1", "private-test-key")
+    monkeypatch.setenv("TAVILY_BASE_URL", "file:///private-test-key")
+
+    result = TavilyWebSearchProvider().search("query")
+
+    assert not result["success"] and "valid HTTP or HTTPS base URL" in result["error"]
+    assert "private-test-key" not in result["error"]
+    tavily_post.assert_not_called()
+
+
+def test_numbered_and_plural_aliases_are_hermetic():
+    from tests._fixtures.env_filter import _looks_like_credential
+
+    assert _looks_like_credential("TAVILY_API_KEYS")
+    assert _looks_like_credential("TAVILY_API_KEY_999999")
 
 
 # ─── _tavily_request ─────────────────────────────────────────────────────────
@@ -152,7 +320,7 @@ class TestNormalizeTavilyDocuments:
 class TestWebExtractCacheAttribution:
     """Only cache content under the URL reported by the extract provider."""
 
-    def test_partial_result_caches_under_its_own_requested_url(self):
+    def test_partial_result_caches_under_its_own_requested_url(self, public_dns):
         from tools import web_tools_extract as wte
 
         class _PartialProvider:
@@ -349,9 +517,7 @@ class TestWebExtractTavily:
              patch("plugins.web.tavily.provider.httpx.post", return_value=mock_response), \
              patch("tools.web_tools.async_is_safe_url", _allow_ssrf):
             from tools.web_tools import web_extract_tool
-            result = json.loads(asyncio.get_event_loop().run_until_complete(
-                web_extract_tool(["https://example.com"])
-            ))
+            result = json.loads(asyncio.run(web_extract_tool(["https://example.com"])))
             assert "results" in result
             assert len(result["results"]) == 1
             assert result["results"][0]["url"] == "https://example.com"

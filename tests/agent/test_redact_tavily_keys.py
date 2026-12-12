@@ -12,3 +12,14 @@ def test_segmented_tavily_key_redacted_in_bare_text(file_read):
     result = redact_sensitive_text(f"the key is {key} in prose", force=True, file_read=file_read)
     assert key not in result and "efghi-A1b2C3d4" not in result, result
     assert redact_sensitive_text("tvly-your-key-here", force=True, file_read=file_read) == "tvly-your-key-here"
+
+
+@pytest.mark.parametrize("assignment", [
+    'TAVILY_API_KEY=first-value ; second-value',
+    'TAVILY_API_KEYS=["first-value", "second-value"]',
+    'export TAVILY_API_KEY_900=\'["first-value",\n"second-value"]\'',
+])
+def test_tavily_env_assignment_masks_the_whole_pool(assignment):
+    result = redact_sensitive_text(f"{assignment}\nKEEP=visible", force=True, file_read=True, secret_file=True)
+    assert "first-value" not in result and "second-value" not in result
+    assert "KEEP=visible" in result
