@@ -1,6 +1,6 @@
 """One tool-progress item larger than a Telegram message is shown whole, once (#151789).
 
-A /verbose terminal call queues its full multiline command as ONE progress item. When a content
+A /verbose execute_code call queues its full multiline args as ONE progress item. When a content
 reset closed a flood-held bubble holding such an item, the owed edit was split by the adapter and a
 partial delivery settled it with its tail unseen; a carried remainder holding one went out as one
 send the adapter split, and a failed continuation re-sent the whole group, duplicating its head.
@@ -53,12 +53,13 @@ def _held_bubble(bot, items):
     loop = GatewayTurnProgressMixin()
     loop._ctx = SimpleNamespace(
         source=SimpleNamespace(chat_id="-1001"), _progress_metadata={}, _progress_reply_to=None,
-        _cleanup_progress=False, _run_still_current=lambda: True, progress_grouping="edit",
+        _cleanup_progress=False, _run_still_current=lambda: True, progress_grouping="edit", progress_mode="verbose",
         agent_holder=[SimpleNamespace(is_interrupted=False)], progress_queue=queue.Queue(),
-        last_progress_msg=[None], repeat_count=[0], last_was_terminal_block=[False])
+        last_progress_msg=[None], repeat_count=[0])
     st = loop._progress_edit_state(adapter)
     st.progress_msg_id, st.flood_pending, st.flood_until = "7", True, time.monotonic() + 60
-    for item in items(loop, adapter):
+    loop._runner = SimpleNamespace(_delivery_adapter_for=lambda source: adapter)
+    for item in items(loop):
         loop._progress_absorb(st, item)
     loop._reset_progress_bubble(st)  # a content bubble lands while the window is open
     return loop, st
@@ -69,10 +70,10 @@ def _penalty_runs_out(st):
     st.adapter.__dict__.get("_telegram_send_cooldown_until", {}).clear()
 
 
-def _verbose_command(loop, adapter):
-    command = "\n".join(f"echo MARK{i:04d} " + "x" * 35 for i in range(180))
-    full, _ = loop._progress_terminal_blocks(adapter, "terminal", {"command": command}, "💻")
-    return [full]  # the real producer: one queue item for the whole command
+def _verbose_code(loop):
+    code = "\n".join(f"# MARK{i:04d} " + "x" * 35 for i in range(180))
+    loop._progress_build_message("execute_code", None, {"code": code})
+    return [loop._ctx.progress_queue.get_nowait()]
 
 
 def _markers(bot):
@@ -82,19 +83,20 @@ def _markers(bot):
 @pytest.mark.asyncio
 async def test_an_oversized_item_refused_mid_way_still_reaches_the_screen():
     bot = _bot(lambda attempt: RetryAfter(20) if attempt == 1 else None)
-    loop, st = _held_bubble(bot, _verbose_command)
+    loop, st = _held_bubble(bot, _verbose_code)
 
     for _ in range(6):
         _penalty_runs_out(st)
         await loop._deliver_flood_pending_progress(st)
 
-    assert set(_markers(bot)) == MARKERS
+    shown = _markers(bot)
+    assert len(shown) == len(MARKERS) and set(shown) == MARKERS
 
 
 @pytest.mark.asyncio
 async def test_a_carried_oversized_item_is_never_shown_twice():
     bot = _bot(lambda attempt: BadRequest("Chat write forbidden") if attempt == 2 else None)
-    loop, st = _held_bubble(bot, lambda loop, adapter: [
+    loop, st = _held_bubble(bot, lambda loop: [
         "short head", "\n".join(f"MARK{i:04d} " + "x" * 45 for i in range(180))])
 
     for _ in range(8):

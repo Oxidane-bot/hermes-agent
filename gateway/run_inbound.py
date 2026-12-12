@@ -394,8 +394,14 @@ class GatewayInboundMixin(
             return None
         if _pending_clarify is None or self._refused_clarify(event, _pending_clarify.clarify_id):
             return None  # another member's message is their own message, not this clarify's answer
+        _bound_text = None
+        if (source.platform == Platform.TELEGRAM and event.reply_to_message_id
+                and _pending_clarify.choices and not _pending_clarify.multi_select):
+            intake = self._intake_adapter_for(source)
+            if callable(getattr(type(intake), "bound_clarify_reply_text", None)):
+                _bound_text = intake.bound_clarify_reply_text(event, _pending_clarify.clarify_id, _quick_key)
         _clarify_has_audio = bool(self._pending_event_audio_paths(event))
-        _raw_clarify_reply = await self._prepare_clarify_reply_text(event)
+        _raw_clarify_reply = _bound_text or await self._prepare_clarify_reply_text(event)
 
         def _retain(why: str) -> str:
             logger.info(
@@ -413,6 +419,10 @@ class GatewayInboundMixin(
         # Settle only the clarify the sender was checked against: transcription awaits, and the
         # session may hold another member's question by now. If ours is gone, this is a message.
         _text_outcome = _clarify_mod.attempt_text_response(_pending_clarify.clarify_id, _raw_clarify_reply)
+        if _text_outcome == _clarify_mod.TEXT_REJECTED_PROSE and _bound_text:
+            _text_outcome = (_clarify_mod.TEXT_RESOLVED
+                             if _clarify_mod.resolve_gateway_clarify(_pending_clarify.clarify_id, _bound_text)
+                             else _clarify_mod.TEXT_NO_PENDING)
         if _text_outcome == _clarify_mod.TEXT_RESOLVED:
             logger.info(
                 "Gateway intercepted clarify text response (session=%s, id=%s)",
@@ -1830,12 +1840,17 @@ class GatewayInboundMixin(
         return await self._prepare_inbound_message_text(**kwargs)
 
     async def _prepare_clarify_reply_text(self, event) -> str:
-        """Raw text or successful voice transcripts. A typed reply to a voice note answers with the typed
-        text the adapter recorded: the replied-to speech and its attachment note are context only."""
+        """Use authored Telegram captions and typed replies before falling back to successful STT."""
         if typed := getattr(event, "_telegram_replied_voice_typed_text", None):  # adapter-private
             return typed
+        telegram_voice = event.source.platform == Platform.TELEGRAM and event.message_type == MessageType.VOICE
+        if telegram_voice:
+            original = getattr(event, "_rewritten_from", event)
+            caption, _ = getattr(original, "_telegram_clarify_text", ("", None))
+            if caption:
+                return caption
         if not self._pending_event_audio_paths(event):
-            return (event.text or "").strip()
+            return "" if telegram_voice else (event.text or "").strip()
         _, successful_transcripts = await self._transcribe_pending_audio_event_once(event, "")
         return "\n\n".join(t.strip() for t in successful_transcripts if t.strip())
 

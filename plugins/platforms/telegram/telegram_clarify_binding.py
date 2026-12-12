@@ -1,16 +1,15 @@
 """Bind a Telegram clarify prompt to the message that carries its buttons.
 
 A ``cl:<id>:<idx>`` callback is accepted only from the exact ``(chat_id, message_id)`` the clarify was
-rendered on. Chat-level authorization proves the caller may answer *some* prompt in that chat; it
-cannot tell a deliberate tap on this prompt from a callback that arrived on another message (#102957).
-A mismatch leaves the entry pending so the real prompt stays answerable, and is logged with enough
-non-secret provenance (callback-query id, caller id, both message identities) to audit afterwards.
+rendered on. A native text reply must match that message and its session before it can supply a
+custom choice. Chat-level authorization alone does not establish which prompt the user answered.
 """
 
 from __future__ import annotations
 
 import contextlib
 import dataclasses
+import html
 import logging
 from typing import Any, Optional
 
@@ -37,6 +36,40 @@ class ClarifyPrompt:
     def from_sent(cls, session_key: str, msg: Any) -> ClarifyPrompt:
         return cls(session_key, _ident(getattr(msg, "chat_id", None)), _ident(getattr(msg, "message_id", None)),
                    _ident(getattr(msg, "message_thread_id", None)))
+
+    def reply_text(self, event: Any, session_key: str) -> Optional[str]:
+        """Authored text from a native reply to this card in its session and chat."""
+        replied = getattr(event.raw_message, "reply_to_message", None)
+        reply_to = _ident(getattr(replied, "message_id", None))
+        if self.message_id is None or (self.session_key, self.chat_id, self.message_id) != (
+            session_key, event.source.chat_id, reply_to,
+        ):
+            return None
+        text, dispatched = getattr(event, "_telegram_clarify_text", (None, None))
+        # A merged batch may contain separately authored messages that need normal routing.
+        return text if event.text == dispatched else None
+
+
+def build_clarify_prompt(
+    adapter: Any, question: str, choices: Optional[list], clarify_id: str, session_key: str,
+):
+    """Build the prompt and bind its identity when Telegram confirms the send."""
+    from plugins.platforms.telegram.adapter import InlineKeyboardButton, InlineKeyboardMarkup, t
+    from plugins.platforms.telegram.telegram_clarify_multi import multi_prompt_extras
+
+    text = f"❓ {html.escape(question)}"
+    keyboard = None
+    if choices:
+        # Full option text in the body (mobile truncates button labels); buttons keep numeric labels.
+        text += "\n\n" + "\n".join(f"{i + 1}. {html.escape(str(c))}" for i, c in enumerate(choices))
+        if multi := multi_prompt_extras(adapter, clarify_id, len(choices)):
+            text, keyboard = text + multi[0], multi[1]
+        else:
+            # Telegram caps callback_data at 64 bytes; keep "cl:<id>:<idx>" short.
+            rows = [[InlineKeyboardButton(str(idx + 1), callback_data=f"cl:{clarify_id}:{idx}")] for idx in range(len(choices))]
+            rows.append([InlineKeyboardButton(t("platform.telegram.prompt.other"), callback_data=f"cl:{clarify_id}:other")])
+            keyboard = InlineKeyboardMarkup(rows)
+    return text, keyboard, lambda msg: adapter._clarify_state.__setitem__(clarify_id, ClarifyPrompt.from_sent(session_key, msg))
 
 
 async def tap_matches_prompt(query: Any, clarify_id: str, prompt: ClarifyPrompt, denial: str) -> bool:

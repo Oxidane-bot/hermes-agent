@@ -213,9 +213,9 @@ from plugins.platforms.telegram.telegram_media_fetch import (
     cache_replied_media, fetch_telegram_file, local_root, merged_typed_text, record_typed_text)
 from plugins.platforms.telegram.telegram_ids import normalize_telegram_chat_id, parse_send_target, parse_telegram_message_id
 from plugins.platforms.telegram.telegram_resolved_prompt import edit_keeping_prompt
-from plugins.platforms.telegram.telegram_clarify_binding import ClarifyPrompt, tap_matches_prompt
+from plugins.platforms.telegram.telegram_clarify_binding import ClarifyPrompt, build_clarify_prompt, tap_matches_prompt
 from plugins.platforms.telegram.dm_topic_callbacks import DmPromptIndex
-from plugins.platforms.telegram.telegram_clarify_multi import handle_multi_token, multi_prompt_extras, resolve_clarify_choice
+from plugins.platforms.telegram.telegram_clarify_multi import handle_multi_token, resolve_clarify_choice
 from plugins.platforms.telegram.telegram_topic_transfer import TopicTransferFn, apply_root_dm_topic_transfer
 from gateway.approval_actor import picker_refusal, update_prompt_refusal
 from plugins.platforms.telegram.callback_answer import TOAST_LIMIT as _TOAST_LIMIT, answer_callback, answer_or_note, refuse_tap
@@ -3903,22 +3903,13 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Render a clarify prompt: numbered buttons per choice plus "✏️ Other (type answer)" (flips to
         text-capture mode); without choices, plain question and the gateway text-intercept captures."""
-        def build():
-            text = f"❓ {_html.escape(question)}"
-            keyboard = None
-            if choices:
-                # Full option text in the body (mobile truncates button labels); buttons keep numeric labels.
-                text += "\n\n" + "\n".join(f"{i + 1}. {_html.escape(str(c))}" for i, c in enumerate(choices))
-                if multi := multi_prompt_extras(self, clarify_id, len(choices)):  # toggles + Send (#154195)
-                    text, keyboard = text + multi[0], multi[1]
-                else:
-                    # Telegram caps callback_data at 64 bytes; keep "cl:<id>:<idx>" short.
-                    rows = [[InlineKeyboardButton(str(idx + 1), callback_data=f"cl:{clarify_id}:{idx}")] for idx in range(len(choices))]
-                    rows.append([InlineKeyboardButton(t("platform.telegram.prompt.other"), callback_data=f"cl:{clarify_id}:other")])
-                    keyboard = InlineKeyboardMarkup(rows)
-            return text, keyboard, lambda msg: self._clarify_state.__setitem__(clarify_id, ClarifyPrompt.from_sent(session_key, msg))
         return await self._send_prompt(
-            "send_clarify", chat_id, metadata, build, parse_mode=ParseMode.HTML, thread_id=self._metadata_thread_id(metadata))
+            "send_clarify", chat_id, metadata, lambda: build_clarify_prompt(self, question, choices, clarify_id, session_key),
+            parse_mode=ParseMode.HTML, thread_id=self._metadata_thread_id(metadata))
+
+    def bound_clarify_reply_text(self, event: MessageEvent, clarify_id: str, session_key: str) -> Optional[str]:
+        prompt = self._clarify_state.get(clarify_id)
+        return prompt.reply_text(event, session_key) if prompt is not None else None
 
     @staticmethod
     def _provider_get_label():
@@ -5876,9 +5867,12 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         media cached, attribution applied."""
         from plugins.platforms.telegram.telegram_context import group_trigger_text
         event = self._build_message_event(msg, msg_type, update_id=update.update_id)
-        event.text = group_trigger_text(self, msg, event.text) or ""
+        event.text = authored = group_trigger_text(self, msg, event.text) or ""
         await self._cache_replied_media(msg, event)
-        return self._apply_telegram_group_observe_attribution(event)
+        event = self._apply_telegram_group_observe_attribution(event)
+        if msg_type == MessageType.TEXT:
+            event._telegram_clarify_text = (authored.strip(), event.text)  # type: ignore[attr-defined]
+        return event
 
     async def _handle_text_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Handle incoming text (or text-less ``rich_message`` blocks); buffers client-split chunks into one event."""
@@ -6212,6 +6206,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         if msg.caption:
             from plugins.platforms.telegram.telegram_context import group_trigger_text
             event.text = group_trigger_text(self, msg, expand_link_entities(msg)) or ""
+        caption = event.text.strip() if msg.caption else ""
         # Stickers: _handle_sticker overwrites event.text with its vision description, so observe attribution must run after it.
         if msg.sticker:
             await self._handle_sticker(msg, event)
@@ -6234,6 +6229,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 await self._surface_media_cache_failure(msg, event, "photo", e)
         if msg.voice:  # voice/audio cached for STT transcription; video for vision
             await cache_inbound_voice(self, msg, event, clips)
+            event._telegram_clarify_text = (caption, event.text)  # type: ignore[attr-defined]
         elif msg.audio:
             await self._cache_inbound_av(msg, event, msg.audio, "audio file", "audio", ".mp3", "audio/mp3")
         elif video := msg.video or getattr(msg, "video_note", None):

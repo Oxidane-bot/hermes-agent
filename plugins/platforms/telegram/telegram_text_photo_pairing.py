@@ -97,6 +97,13 @@ def absorb_claimed_text(adapter: Any, msg: Any, event: MessageEvent) -> None:
     task = adapter._pending_text_batch_tasks.pop(key, None)
     if task is not None and not task.done():
         task.cancel()
+    if event.message_type == MessageType.VOICE:
+        caption, dispatched = getattr(event, "_telegram_clarify_text", ("", None))
+        authored, original = getattr(pending, "_telegram_clarify_text", (None, None))
+        comment = authored if pending.text == original else pending.text
+        if comment:
+            # Keep the original dispatch text so the merged event is not a native choice reply.
+            event._telegram_clarify_text = (with_comment(adapter, comment, caption), dispatched)
     event.text = with_comment(adapter, pending.text, event.text)
     if CAPTION_TEXT_ATTR in event.__dict__:  # a document inlined its text: an album merge rebuilds from the caption
         event.__dict__[CAPTION_TEXT_ATTR] = with_comment(adapter, pending.text, event.__dict__[CAPTION_TEXT_ATTR])

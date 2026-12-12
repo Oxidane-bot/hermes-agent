@@ -1759,8 +1759,7 @@ _strip_media_directives = _strip_media_tag_directives
 class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     """Base class for platform adapters: connect/auth, receive, send, handle media."""
 
-    # ``format_message`` renders ``` fences as real code blocks (tool-progress then sends a bare
-    # fenced terminal command; plain-text platforms get the preview).
+    # ``format_message`` renders Markdown fences as code blocks.
     supports_code_blocks: bool = False
     # Typing indicator renders TEXT (status line); the gateway then feeds set_status_text().
     supports_status_text: bool = False

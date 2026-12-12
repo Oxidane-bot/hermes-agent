@@ -4,16 +4,19 @@ Verifies that users get an immediate status response instead of total silence
 when the agent is working on a task. See PR fix for the @Lonely__MH report.
 """
 import time
-from unittest.mock import ANY, AsyncMock, MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 
 import pytest
 
 from gateway.platforms.base import (
     Platform,
+    SendResult,
     SessionSource,
     build_session_key,
 )
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway.turn_context import TurnContext
 
 
 # ---------------------------------------------------------------------------
@@ -467,6 +470,43 @@ class TestLongRunningNotificationOwnership:
         assert runner._should_emit_long_running_notification(
             "sess", original_agent, executor_task=None
         ) is False
+
+    @pytest.mark.asyncio
+    async def test_heartbeat_retries_original_id_until_edit_fails_permanently(self, monkeypatch):
+        runner, _ = _make_runner()
+        source = SessionSource(platform=Platform.TELEGRAM, chat_id="123", chat_type="dm")
+        ctx = TurnContext(source=source, session_key="sess")
+        ctx.agent_holder[0] = runner._session_state("sess").turn.agent = object()
+        ctx._cleanup_progress = True
+        adapter = SimpleNamespace(
+            send=AsyncMock(side_effect=[SendResult(True, "original"), SendResult(True, "replacement")]),
+            edit_message=AsyncMock(side_effect=[
+                SendResult(False, retryable=True),
+                SendResult(True, "original"),
+                SendResult(False, retryable=False),
+                SendResult(True, "replacement"),
+            ]),
+        )
+        runner._delivery_adapter_for = lambda _source: adapter
+        disp = MagicMock()
+        disp._display_surface_mode.return_value = "on"
+        ticks = iter([True] * 5 + [False])
+
+        async def tick(_interval):
+            if not next(ticks):
+                runner._session_state("sess").turn.agent = None
+
+        monkeypatch.setattr("gateway.run_turn.asyncio", SimpleNamespace(sleep=tick))
+        await runner._run_agent_notify_long_running(disp, ctx, [None])
+
+        assert adapter.send.await_count == 2
+        assert adapter.edit_message.await_args_list == [
+            call("123", "original", ANY),
+            call("123", "original", ANY),
+            call("123", "original", ANY),
+            call("123", "replacement", ANY),
+        ]
+        assert ctx._cleanup_msg_ids == ["original", "replacement"]
 
     @pytest.mark.asyncio
     async def test_restart_during_heartbeat_edit_sends_no_fallback_bubble(self, monkeypatch):
