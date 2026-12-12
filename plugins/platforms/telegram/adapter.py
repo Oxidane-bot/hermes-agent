@@ -213,7 +213,7 @@ from plugins.platforms.telegram.telegram_media_fetch import (
     cache_replied_media, fetch_telegram_file, local_root, merged_typed_text, record_typed_text)
 from plugins.platforms.telegram.telegram_ids import normalize_telegram_chat_id, parse_send_target, parse_telegram_message_id
 from plugins.platforms.telegram.telegram_resolved_prompt import edit_keeping_prompt
-from plugins.platforms.telegram.telegram_clarify_binding import ClarifyPrompt, build_clarify_prompt, tap_matches_prompt
+from plugins.platforms.telegram.telegram_clarify_binding import CLARIFY_TEXT_ATTR, ClarifyPrompt, build_clarify_prompt, tap_matches_prompt
 from plugins.platforms.telegram.dm_topic_callbacks import DmPromptIndex
 from plugins.platforms.telegram.telegram_clarify_multi import handle_multi_token, resolve_clarify_choice
 from plugins.platforms.telegram.telegram_topic_transfer import TopicTransferFn, apply_root_dm_topic_transfer
@@ -5871,7 +5871,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         await self._cache_replied_media(msg, event)
         event = self._apply_telegram_group_observe_attribution(event)
         if msg_type == MessageType.TEXT:
-            event._telegram_clarify_text = (authored.strip(), event.text)  # type: ignore[attr-defined]
+            setattr(event, CLARIFY_TEXT_ATTR, (authored.strip(), event.text))
         return event
 
     async def _handle_text_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -6229,7 +6229,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 await self._surface_media_cache_failure(msg, event, "photo", e)
         if msg.voice:  # voice/audio cached for STT transcription; video for vision
             await cache_inbound_voice(self, msg, event, clips)
-            event._telegram_clarify_text = (caption, event.text)  # type: ignore[attr-defined]
+            setattr(event, CLARIFY_TEXT_ATTR, (caption, event.text))
         elif msg.audio:
             await self._cache_inbound_av(msg, event, msg.audio, "audio file", "audio", ".mp3", "audio/mp3")
         elif video := msg.video or getattr(msg, "video_note", None):

@@ -39,7 +39,7 @@ from gateway.session import SessionSource, build_session_context, label_shared_s
 from gateway.turn_lease import TurnLeaseTimeoutError
 from hermes_cli.observability.shared_metrics_busy import (
     note_busy_admitting, note_busy_outcome, settle_busy_arrival, stamp_busy_arrival)
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
     from gateway.run import GatewayRunner
@@ -397,7 +397,7 @@ class GatewayInboundMixin(
         _bound_text = None
         if (source.platform == Platform.TELEGRAM and event.reply_to_message_id
                 and _pending_clarify.choices and not _pending_clarify.multi_select):
-            intake = self._intake_adapter_for(source)
+            intake = cast("GatewayRunner", self)._intake_adapter_for(source)
             if callable(getattr(type(intake), "bound_clarify_reply_text", None)):
                 _bound_text = intake.bound_clarify_reply_text(event, _pending_clarify.clarify_id, _quick_key)
         _clarify_has_audio = bool(self._pending_event_audio_paths(event))

@@ -23,6 +23,7 @@ from typing import Any, Optional
 from gateway.platforms.event import MessageEvent, MessageType, TextBatchKey
 from gateway.platforms.helpers import caption_is_command
 from plugins.platforms.telegram.telegram_batching import adopt_routing
+from plugins.platforms.telegram.telegram_clarify_binding import CLARIFY_TEXT_ATTR
 from plugins.platforms.telegram.telegram_media_group import CAPTION_TEXT_ATTR, tracking_album_items
 
 # Upper bound on how long a due text flush waits for a claiming image's download.
@@ -98,12 +99,12 @@ def absorb_claimed_text(adapter: Any, msg: Any, event: MessageEvent) -> None:
     if task is not None and not task.done():
         task.cancel()
     if event.message_type == MessageType.VOICE:
-        caption, dispatched = getattr(event, "_telegram_clarify_text", ("", None))
-        authored, original = getattr(pending, "_telegram_clarify_text", (None, None))
+        caption, dispatched = getattr(event, CLARIFY_TEXT_ATTR, ("", None))
+        authored, original = getattr(pending, CLARIFY_TEXT_ATTR, (None, None))
         comment = authored if pending.text == original else pending.text
         if comment:
             # Keep the original dispatch text so the merged event is not a native choice reply.
-            event._telegram_clarify_text = (with_comment(adapter, comment, caption), dispatched)
+            setattr(event, CLARIFY_TEXT_ATTR, (with_comment(adapter, comment, caption), dispatched))
     event.text = with_comment(adapter, pending.text, event.text)
     if CAPTION_TEXT_ATTR in event.__dict__:  # a document inlined its text: an album merge rebuilds from the caption
         event.__dict__[CAPTION_TEXT_ATTR] = with_comment(adapter, pending.text, event.__dict__[CAPTION_TEXT_ATTR])

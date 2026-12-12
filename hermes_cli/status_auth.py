@@ -95,9 +95,9 @@ def _render_api_keys(ctx):
     from hermes_cli.auth import get_anthropic_key
     # Anthropic uses the dedicated lookup (it also resolves OAuth tokens).
     for name, env_ref in (*_API_KEYS.items(), ("Anthropic", get_anthropic_key)):
-        if env_ref == "TAVILY_API_KEY":
+        if isinstance(env_ref, str) and env_ref == "TAVILY_API_KEY":
             pool = get_provider_key_pool(env_ref)
-            display = pool.summary() or config.redact_key(next(iter(pool.keys), None))
+            display = pool.summary() or config.redact_key(next(iter(pool.keys), ""))
             _status._row(name, bool(pool.keys), display)
             continue
         value = env_ref() if callable(env_ref) else _status._first_env_value(env_ref)

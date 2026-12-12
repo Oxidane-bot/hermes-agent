@@ -19,7 +19,7 @@ from pathlib import Path
 import re
 import sys
 import time
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar, overload
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import httpx
@@ -405,9 +405,21 @@ def _candidate_to_dict(candidate: CandidateResult) -> dict[str, Any]:
     return asdict(candidate)
 
 
+_Namespace = TypeVar("_Namespace")
+
+
 class _Parser(argparse.ArgumentParser):
-    def parse_args(self, args: Sequence[str] | None = None, namespace: argparse.Namespace | None = None) -> argparse.Namespace:
-        parsed = super().parse_args(args, namespace)
+    @overload
+    def parse_args(self, args: Iterable[str] | None = None, namespace: None = None) -> argparse.Namespace: ...
+
+    @overload
+    def parse_args(self, args: Iterable[str] | None, namespace: _Namespace) -> _Namespace: ...
+
+    @overload
+    def parse_args(self, *, namespace: _Namespace) -> _Namespace: ...
+
+    def parse_args(self, args: Iterable[str] | None = None, namespace: _Namespace | None = None) -> argparse.Namespace | _Namespace:
+        parsed = super().parse_args(args) if namespace is None else super().parse_args(args, namespace)
         if not getattr(parsed, "controller_url", None):
             self.error("--controller-url is required")
         if not getattr(parsed, "selector", None):
@@ -593,7 +605,7 @@ def watch_gateway_log(
 ) -> None:
     state = LogWatchState()
     log_path = log_path.expanduser()
-    with log_path.open("r", encoding="utf-8", errors="replace") as handle:
+    with log_path.open("r", encoding="utf-8-sig", errors="replace") as handle:
         handle.seek(0, os.SEEK_END)
         LOG.info("Watching %s for Telegram network errors", log_path)
         while True:

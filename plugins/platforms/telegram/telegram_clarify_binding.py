@@ -15,6 +15,9 @@ from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
+# Keep the authored text and original dispatch together so we can recognize a merged reply.
+CLARIFY_TEXT_ATTR = "_telegram_clarify_text"
+
 
 def _ident(value: Any) -> Optional[str]:
     """Normalize a Telegram id (int on the wire, str in state) for comparison."""
@@ -45,7 +48,7 @@ class ClarifyPrompt:
             session_key, event.source.chat_id, reply_to,
         ):
             return None
-        text, dispatched = getattr(event, "_telegram_clarify_text", (None, None))
+        text, dispatched = getattr(event, CLARIFY_TEXT_ATTR, (None, None))
         # A merged batch may contain separately authored messages that need normal routing.
         return text if event.text == dispatched else None
 

@@ -186,7 +186,7 @@ def show_config():
     for env_key, name in _SHOW_CONFIG_API_KEYS:
         if env_key == "TAVILY_API_KEY":
             pool = get_provider_key_pool(env_key)
-            display = pool.summary() or _cfg.redact_key(next(iter(pool.keys), None))
+            display = pool.summary() or _cfg.redact_key(next(iter(pool.keys), ""))
         else:
             display = _cfg.redact_key(_cfg.get_env_value(env_key))
         print(f"  {name:<14} {display}")
