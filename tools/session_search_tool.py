@@ -121,7 +121,7 @@ def _session_meta_block(meta: SessionRecord) -> dict[str, Any]:
 
 def _ok(**payload) -> str:
     _record_returned_data_use(payload)
-    return json.dumps({"success": True, **payload}, ensure_ascii=False)
+    return json.dumps({"success": True, **payload}, ensure_ascii=False, separators=(",", ":"))
 
 
 def _record_returned_data_use(value: Any) -> None:

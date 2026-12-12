@@ -12,6 +12,7 @@ Debug: ``WEB_TOOLS_DEBUG=true`` writes ``logs/web_tools_debug_<UUID>.json``.
 import json
 import logging
 import os
+import re
 from typing import Any, List, Optional, overload
 from agent.web_search_provider import get_provider_key_pool
 # Per-vendor client cache slots; plugins read/write these via tools.web_tools (tests reset them to None).
@@ -358,12 +359,48 @@ def web_search_tool(query: str, limit: int = 5) -> str:
 
         data_block = response_data.get("data")
         debug_call_data["results_count"] = len(data_block.get("web", [])) if isinstance(data_block, dict) else 0
-        result_json = json.dumps(response_data, indent=2, ensure_ascii=False)
+        result_json = _serialize_search_response(response_data, query, _load_web_config().get("search_snippet_chars", 0))
         debug_call_data["final_response_size"] = len(result_json)
         _finish_debug("web_search_tool", debug_call_data)
         return result_json
     except Exception as e:
         return _finish_debug("web_search_tool", debug_call_data, f"Error searching web: {e!s}")
+
+
+def _search_snippet(text: str, terms: list[str], budget: int) -> str:
+    """Keep a literal hit and its context, counting the omission marks in the budget."""
+    if budget > 2:
+        for term in terms:
+            hit = re.search(re.escape(term), text, re.IGNORECASE)
+            if hit:
+                width = budget - 2
+                start = (hit.start() + hit.end() - width) // 2
+                if start <= 0:
+                    break
+                if start + width >= len(text):
+                    return "…" + text[-(budget - 1):]
+                return "…" + text[start:start + width] + "…"
+    return text[:budget - 1] + "…"
+
+
+def _serialize_search_response(response: dict, query: str, snippet_chars: int) -> str:
+    """Apply the profile's display budget after memoization, never to the cached provider data."""
+    data = response.get("data")
+    if (type(snippet_chars) is not int or snippet_chars <= 0 or not response.get("success")
+            or not isinstance(data, dict) or not isinstance(entries := data.get("web"), list)):
+        return json.dumps(response, indent=2, ensure_ascii=False)
+
+    # Prefer a phrase, then longer individual terms. Ignore filters such as site: and -excluded.
+    phrase = " ".join(part for part in query.split() if not part.startswith(("site:", "filetype:", "-"))).strip('"')
+    words = sorted(dict.fromkeys(re.findall(r"\w+", phrase)), key=len, reverse=True)
+    terms = [term for term in dict.fromkeys([phrase, *words[:8]]) if term]
+    results = []
+    for entry in entries:
+        text = entry.get("description") if isinstance(entry, dict) else None
+        if isinstance(text, str) and len(text) > snippet_chars and not entry.get("error"):
+            entry = {**entry, "description": _search_snippet(text, terms, snippet_chars)}
+        results.append(entry)
+    return json.dumps({**response, "data": {**data, "web": results}}, separators=(",", ":"), ensure_ascii=False)
 
 
 def _memoized_search(provider, query: str, limit: int) -> dict:

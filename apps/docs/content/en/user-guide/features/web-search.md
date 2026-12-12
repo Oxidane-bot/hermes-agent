@@ -50,6 +50,20 @@ If you have a paid [Nous Portal](https://portal.nousresearch.com) subscription, 
 
 ---
 
+## Limit search snippets
+
+`web.search_snippet_chars` defaults to `0`, which keeps the full descriptions from your search provider.
+Set it to a positive integer to limit each description in `web_search` results.
+
+```yaml
+web:
+  search_snippet_chars: 480
+```
+
+For longer descriptions, Hermes shows text around the search phrase or a matching term.
+If nothing matches, it shows the beginning. Each `…` marks omitted text and counts toward the limit.
+Titles, URLs, rankings, and cached descriptions stay intact. Use `web_extract` to read a source in detail.
+
 ## How `web_extract` handles long pages
 
 Backends return raw page markdown, which can be huge (forum threads, docs sites, news articles with embedded comments). To keep your context window usable, `web_extract` applies a **deterministic character budget** — no LLM summarization is involved:

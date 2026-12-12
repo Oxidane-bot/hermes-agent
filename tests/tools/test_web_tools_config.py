@@ -587,6 +587,50 @@ class TestWebSearchSchema:
         fake_search.assert_called_once_with("docs", 100)
 
 
+@pytest.mark.parametrize("query", ["thunder forecast", "site:example.test 雷雨", "storm 雷雨"])
+def test_search_snippets_preserve_hits_and_full_cached_results(tmp_path, monkeypatch, query):
+    from hermes_cli.config import atomic_config_write
+    from tools.web_tools import web_search_tool
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    config = tmp_path / "config.yaml"
+    web = {"search_backend": "fixture", "cache_enabled": True}
+    atomic_config_write(config, {"web": {**web, "search_snippet_chars": 42}})
+    anchor = "THUNDER FORECAST 雷雨 19:30"
+    long = "首页 " * 100 + anchor + " details" * 60
+    fields = {"title": "天气", "url": "https://example.test", "position": 1}
+    entries = [{**fields, "description": long}, {"description": "短文"}, {"description": "a" * 100}]
+    provider = MagicMock()
+    provider.name = "fixture"
+    provider.search.return_value = {"success": True, "data": {"web": entries, "count": 3}}
+    monkeypatch.setattr("agent.web_search_registry.get_provider", lambda name: provider)
+
+    raw = web_search_tool(query)
+    results = json.loads(raw)["data"]["web"]
+    snippet = results[0].pop("description")
+    assert len(snippet) <= 42 and anchor in snippet
+    assert snippet.startswith("…") and snippet.endswith("…")
+    assert results == [fields, {"description": "短文"}, {"description": "a" * 41 + "…"}]
+    assert "\n" not in raw
+
+    atomic_config_write(config, {"web": {**web, "search_snippet_chars": 0}})
+    full = json.loads(web_search_tool(query))
+    assert full == provider.search.return_value and full["data"]["web"][0]["description"] == long
+    assert provider.search.call_count == 1
+
+
+def test_search_snippets_keep_errors_and_omit_only_the_missing_side():
+    from tools.web_tools import _serialize_search_response
+
+    error = {"description": "Temporary provider error", "error": "retry later"}
+    rows = [{"description": "fall ⭐🌙 abc"}, {"description": "abc ⭐🌙 fall"}, error]
+    data = {"success": True, "data": {"web": rows}}
+    result = json.loads(_serialize_search_response(data, "fall", 8))
+    assert result["data"]["web"] == [{"description": "fall ⭐🌙…"}, {"description": "…⭐🌙 fall"}, error]
+    data["success"] = False
+    assert json.loads(_serialize_search_response(data, "fall", 8)) == data
+
+
 class TestWebSearchErrorHandling:
     """Test suite for web_search_tool() error responses."""
 
