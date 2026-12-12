@@ -3,6 +3,9 @@
 </p>
 
 # Hermes Agent ☤
+
+**Oxidane fork** · [Fork changes and source installation](FORK.md) · [Releases](https://github.com/Oxidane-bot/hermes-agent/releases)
+
 <p align="center">
   <a href="https://hermes-agent.nousresearch.com/">Hermes Agent</a> | <a href="https://hermes-agent.nousresearch.com/">Hermes Desktop</a>
 </p>
