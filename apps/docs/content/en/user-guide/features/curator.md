@@ -58,10 +58,11 @@ curator:
   stale_after_days: 14
   archive_after_days: 30
   consolidate: false           # LLM umbrella-building pass — opt-in (prune-only by default)
+  mode: off                    # off | consolidate | targeted_slim (one bloated/broken skill per run with lint gate)
   prune_builtins: false        # opt in to archiving unused bundled built-in skills too (hub skills always exempt)
 ```
 
-To disable entirely, set `curator.enabled: false`. To keep the always-on pruning but opt into LLM consolidation, set `curator.consolidate: true`.
+To disable entirely, set `curator.enabled: false`. To keep the always-on pruning but opt into LLM consolidation, set `curator.consolidate: true` (or `curator.mode: consolidate`). Set `curator.mode: targeted_slim` to pick one bloated or broken skill per run via deterministic lint checks and automatically roll back the snapshot if scripts are dropped or new dead links / syntax errors appear.
 
 ### Running the review on a cheaper aux model
 

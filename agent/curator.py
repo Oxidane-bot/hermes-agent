@@ -159,6 +159,14 @@ def get_consolidate() -> bool:
     return bool(_load_config().get("consolidate", DEFAULT_CONSOLIDATE))
 
 
+def get_mode() -> str:
+    """Curator LLM mode: ``off`` | ``consolidate`` | ``targeted_slim``."""
+    raw = str(_load_config().get("mode") or "").strip().lower()
+    if raw in ("off", "consolidate", "targeted_slim"):
+        return raw
+    return "consolidate" if get_consolidate() else "off"
+
+
 # --- Idle / interval check ---
 
 def _parse_iso(ts: Optional[str]) -> Optional[datetime]:
@@ -929,31 +937,72 @@ def _consolidation_pass(prefix: str, auto_summary: str, dry_run: bool, before_na
     return final_summary, llm_meta
 
 
+def _targeted_slim_pass(
+    prefix: str, auto_summary: str, dry_run: bool, snap_id: Optional[str],
+) -> tuple[str, dict[str, Any]]:
+    """Pick one bloated/broken skill via ``curator_lint``, slim it, and roll back on regression."""
+    from agent import curator_backup, curator_lint
+
+    skills_dir = get_hermes_home() / "skills"
+    pinned = {str(r.get("name") or "") for r in _safe_curated_report() if r.get("pinned")}
+    target = curator_lint.pick_slim_target(
+        skills_dir,
+        pinned_names=pinned,
+        cron_names=_cron_referenced_skills(),
+    )
+    if target is None:
+        return f"{prefix}{auto_summary}; llm: skipped (no slim target)", _llm_meta("skipped (no slim target)")
+    if dry_run:
+        msg = f"dry-run target={target.rel_name} (tier={target.tier}, SKILL={target.skill_chars}ch, total={target.total_chars}ch, issues={target.hard_issue_count})"
+        return f"{prefix}{auto_summary}; llm: {msg}", _llm_meta(msg)
+    prompt = curator_lint.build_targeted_slim_prompt(target)
+    llm_meta = _run_llm_review(prompt, max_iterations=20)
+    after = curator_lint.lint_skill(target.skill_dir, skills_dir)
+    ok, reasons = curator_lint.check_slim_gate(target, after)
+    if not ok:
+        reason_txt = "; ".join(reasons)
+        if snap_id:
+            curator_backup.rollback(snap_id)
+        llm_meta["error"] = f"slim gate rejected ({reason_txt})"
+        llm_meta["summary"] = f"rolled back {target.rel_name}: {reason_txt}"
+        return f"{prefix}{auto_summary}; llm: {llm_meta['summary']}", llm_meta
+    delta = after.skill_chars - target.skill_chars
+    tot_delta = after.total_chars - target.total_chars
+    llm_meta["summary"] = (
+        f"slimmed {target.rel_name}: SKILL {target.skill_chars}->{after.skill_chars} ({delta:+d}ch), "
+        f"total {target.total_chars}->{after.total_chars} ({tot_delta:+d}ch), "
+        f"issues {target.hard_issue_count}->{after.hard_issue_count}"
+    )
+    return f"{prefix}{auto_summary}; llm: {llm_meta['summary']}", llm_meta
+
+
 def run_curator_review(
     on_summary: Optional[Callable[[str], None]] = None, synchronous: bool = False,
     dry_run: bool = False, consolidate: Optional[bool] = None, trigger: str = "manual",
 ) -> dict[str, Any]:
-    """Execute a single curator review pass: (1) automatic state transitions (no LLM); (2) if *consolidate* and there are
-    candidates, fork an AIAgent on the review prompt; (3) update .curator_state; (4) call *on_summary*.
-    *synchronous* runs the LLM review in the calling thread (default: daemon thread). *consolidate* ``None`` reads
-    ``curator.consolidate`` (OFF by default); when off only the deterministic prune runs — no fork, no aux cost.
-    *dry_run* SKIPS the stale/archive transitions and instructs the fork to report only; REPORT.md is still written and
-    recorded in ``state.last_report_path`` so users can read what WOULD have happened."""
-    consolidate = get_consolidate() if consolidate is None else consolidate
+    """Execute a single curator review pass: (1) automatic state transitions (no LLM); (2) depending on
+    ``curator.mode`` (``off`` / ``consolidate`` / ``targeted_slim``), fork an AIAgent; (3) update
+    .curator_state; (4) call *on_summary*. *consolidate* explicit True/False overrides mode for legacy callers."""
+    if consolidate is None:
+        mode = get_mode()
+        consolidate = mode == "consolidate"
+    else:
+        mode = "consolidate" if consolidate else "off"
     start = datetime.now(UTC)
     hermes_home = get_hermes_home()  # the LLM pass may run on a thread with no profile binding
+    snap_id: Optional[str] = None
     if dry_run:  # count candidates without mutating state
         counts = {"checked": len(_safe_curated_report()), "marked_stale": 0, "archived": 0, "reactivated": 0}
     else:
         from agent import curator_backup
         # The prune-only pass just renames directories into .archive/ (its own undo) and every edit is
-        # ledgered; only the LLM consolidation pass rewrites content in place, so only it earns a
-        # whole-tree snapshot. Retention still runs so old snapshots age out either way.
-        if consolidate:
+        # ledgered; only LLM passes rewrite content in place, so only they earn a whole-tree snapshot.
+        if mode in ("consolidate", "targeted_slim"):
             # Best-effort, never blocks the run: a transient disk issue must not silently disable the curator forever.
             try:
-                snap = curator_backup.snapshot_skills(reason="pre-curator-run")
+                snap = curator_backup.snapshot_skills(reason="pre-curator-run" if mode == "consolidate" else "pre-curator-slim")
                 if snap is not None:
+                    snap_id = snap.name
                     _notify(on_summary, f"curator: snapshot created ({snap.name})")
             except Exception as e:
                 logger.debug("Curator pre-run snapshot failed: %s", e, exc_info=True)
@@ -978,7 +1027,9 @@ def run_curator_review(
         # Snapshot skill state BEFORE the LLM pass so the report can diff.
         before_report = _safe_curated_report()
         before_names = set(_by_name(before_report))
-        if consolidate:
+        if mode == "targeted_slim":
+            final_summary, llm_meta = _targeted_slim_pass(prefix, auto_summary, dry_run, snap_id)
+        elif mode == "consolidate":
             final_summary, llm_meta = _consolidation_pass(prefix, auto_summary, dry_run, before_names)
         else:
             # Prune-only run: record it and write a report, but never fork.
@@ -1101,7 +1152,7 @@ def _resolve_review_provider() -> tuple:
     return rp, model_name, provider, overrides
 
 
-def _run_llm_review(prompt: str) -> dict[str, Any]:
+def _run_llm_review(prompt: str, *, max_iterations: int = 9999) -> dict[str, Any]:
     """Spawn an AIAgent fork on the review prompt. Returns ``final`` (untruncated response), ``summary`` (240-char cap),
     ``model``/``provider`` (what ran), ``tool_calls`` ([{name, arguments}], truncated) and ``error``. Never raises."""
     result_meta: dict[str, Any] = _llm_meta("")
@@ -1134,8 +1185,8 @@ def _run_llm_review(prompt: str) -> dict[str, Any]:
             # mutation goes through ledgered skill_manage; dropping the toolset
             # closes the hole by construction (no command heuristic can).
             enabled_toolsets=["skills"],
-            # Umbrella-building over hundreds of skills takes 50-100 API calls.
-            max_iterations=9999,
+            # Umbrella-building over hundreds of skills takes 50-100 API calls; targeted_slim caps at 20.
+            max_iterations=max_iterations,
             quiet_mode=True, platform="curator", skip_context_files=True,
             # A curation run can compact (50-100 calls): under compression.checkpoint_required it needs the
             # provider it checkpoints with, scoped as a fork.
