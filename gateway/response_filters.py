@@ -332,11 +332,27 @@ def display_metadata_for_event(event: Any) -> dict:
     return {**_producer_card(event), **({"title_preview": preview} if preview else {})}
 
 
+def _audio_paths_metadata(event: Any) -> dict:
+    media_urls = getattr(event, "media_urls", None) or []
+    if not media_urls:
+        return {}
+    import os
+    from gateway.run import _event_media_is_stt_input
+    from terminal_backends.credential_files import to_agent_visible_cache_path
+    paths = [
+        to_agent_visible_cache_path(os.path.abspath(p))
+        for i, p in enumerate(media_urls)
+        if isinstance(p, str) and p and _event_media_is_stt_input(event, i)
+    ]
+    return {"audio_paths": paths} if paths else {}
+
+
 def persisted_user_metadata_for_event(event: Any) -> dict:
     """The user row's display metadata: ``display_metadata_for_event`` plus the canonical admission's
-    ``submission_id``, which lets a client match a send whose ack it never received to its stored row."""
+    ``submission_id``, which lets a client match a send whose ack it never received to its stored row,
+    plus ``audio_paths`` for STT-eligible voice clips so raw paths stay out of model content."""
     from gateway.session_display import admission_submission
-    return {**display_metadata_for_event(event), **admission_submission(event)}
+    return {**display_metadata_for_event(event), **admission_submission(event), **_audio_paths_metadata(event)}
 
 
 def is_machinery_display_kind(display_kind: Any) -> bool:

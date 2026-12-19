@@ -139,13 +139,16 @@ def take_handed_off_clips(event, paths: list[str]) -> dict[str, tuple[str, bool]
     return found
 
 
-def transcript_note(transcript: str, path: str) -> str:
-    """The turn's note for a transcribed clip at *path* (the clip the turn holds, never the gate's).
-    A plain quoted line: a "The user sent a voice message..." wrapper read as a meta-instruction and
-    made the LLM comment on voice mode instead. The path follows on its own line, as every failure
-    branch keeps it: ``content`` is the only record of where the audio lives, in
-    ``_build_media_placeholder``'s marker grammar so a consumer parsing media markers finds it."""
-    return f'"{transcript}"\n[User sent audio: {GatewayInboundTranscriptionMixin._agent_audio_path(path)}]'
+def transcript_note(transcript: str, path: str = "") -> str:
+    """Return the plain transcript for a clip STT already succeeded on.
+
+    Keeping ``[User sent audio: <path>]`` alongside a finished transcript collided with
+    ``_build_media_placeholder``'s untranscribed marker and nudged agents to re-run STT; quotes
+    also made direct user speech look like a snippet to verify. The original audio path stays on
+    ``event.media_urls`` and is persisted in ``display_metadata["audio_paths"]`` instead; failure
+    and STT-disabled branches still keep their inline path."""
+    del path
+    return transcript.strip()
 
 
 class GatewayInboundTranscriptionMixin:

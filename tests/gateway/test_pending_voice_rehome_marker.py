@@ -47,11 +47,15 @@ async def test_queued_voice_transcript_marker_follows_the_rehomed_recording(two_
     with patch("speech.transcription.transcriber.transcribe_audio",
                return_value={"success": True, "transcript": "two cartons", "provider": "local"}):
         await runner._transcribe_pending_audio_event_once(event)  # queued: still on the launch home
-    assert str(clip) in event._gateway_pending_stt_text
+    assert event._gateway_pending_stt_text == "two cartons"
+    assert event.media_urls == [str(clip)]
 
     with _profile_runtime_scope(b):
         rehome_inbound_media(event)
 
     moved = b / "cache" / "audio" / "audio_0123.ogg"
     assert moved.is_file() and not clip.exists()
-    assert event._gateway_pending_stt_text == f'"two cartons"\n[User sent audio: {moved}]'
+    assert event._gateway_pending_stt_text == "two cartons"
+    assert event.media_urls == [str(moved)]
+    from gateway.response_filters import persisted_user_metadata_for_event
+    assert persisted_user_metadata_for_event(event)["audio_paths"] == [str(moved)]
