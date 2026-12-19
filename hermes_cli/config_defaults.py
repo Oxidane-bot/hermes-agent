@@ -147,9 +147,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Responses-only `text.verbosity` (never chat_completions): "" = not sent, or low | medium | high.
         "text_verbosity": "",
         "daybreak": False,  # opt-in; only catalog-listed Codex models (agent/codex_service_tiers.py)
+        "prompt_style": "standard",  # "standard" | "minimal" (Pi-style lean prompt)
         # System-prompt guidance telling the model to call tools instead of describing actions.
-        # "auto" = gpt/codex models; true/false = force for all models; or a list of model-name
-        # substrings (e.g. ["gpt", "codex", "gemini", "qwen"]).
+        # "auto" = gpt/codex; true/false = force; or model-name substrings (e.g. ["gpt", "codex"]).
         "tool_use_enforcement": "auto",
         # Execution-discipline prompt block (tool persistence, tools for arithmetic/system facts,
         # read-back after external writes, count reconciliation, literal identifiers,

@@ -771,6 +771,70 @@ def _join_tier(parts: list[Optional[str]]) -> str:
     return "\n\n".join(p.strip() for p in parts if p and p.strip())
 
 
+_MINIMAL_TOOL_RULES = (
+    "Be concise and talk naturally. Lead with the answer or judgment; skip preamble, process narration, "
+    "and disclaimers about read-only checks. Never fabricate tool results or unverified state; for "
+    "writes with side effects confirm the real result once, and pause before irreversible or high-risk actions."
+)
+
+_MINIMAL_TELEGRAM_HINT = (
+    "Telegram: write naturally in short paragraphs (no tables; bullets only for real multi-item lists). "
+    "Send files via MEDIA:/abs/path and voice bubbles via [[audio_as_voice]]."
+)
+
+
+def _minimal_platform_hint(agent: Any) -> str:
+    key = (agent.platform or "").lower().strip()
+    if key == "telegram":
+        hint = _MINIMAL_TELEGRAM_HINT
+        if "clarify" in (getattr(agent, "valid_tool_names", None) or ()):
+            hint += " Offer fixed choices via `clarify` (tappable buttons, never fake numbered controls)."
+        return hint
+    return platform_hint(agent)
+
+
+def _minimal_runtime_line(agent: Any) -> str:
+    from hermes_time import get_timezone as _hermes_tz, now as _hermes_now, safe_strftime
+    now = _hermes_now()
+    _bits = _zone_bits(now, _hermes_tz())
+    tz_str = f" ({', '.join(_bits)})" if _bits else ""
+    _start = _session_start_like(agent, now)
+    date_line = f"Conversation started: {safe_strftime(_start, '%A, %B %d, %Y')}{tz_str}"
+    if now.strftime("%Y%m%d") != _start.strftime("%Y%m%d"):
+        date_line += f"\nToday's date: {safe_strftime(now, '%A, %B %d, %Y')}"
+    _home = _agent_home(agent)
+    active_profile = _active_profile_name(agent, _ambient_file_safety_profile_name)
+    profile_home = str(_home if _home is not None else get_hermes_home())
+    cwd = _workspace_pin_key()
+    return (
+        f"Profile: {active_profile} ({profile_home})\n"
+        f"Current working directory: {cwd}\n"
+        f"Model: {agent.model} ({agent.provider})\n"
+        f"Platform: {agent.platform}\n"
+        f"{date_line}"
+    )
+
+
+def _build_minimal_system_prompt_parts(agent: Any, system_message: Optional[str] = None) -> dict[str, str]:
+    """Pi-style lean prompt: SOUL.md leads, verbose harness SOPs/XML/coding essays omitted."""
+    _cc_len = getattr(getattr(agent, "context_compressor", None), "context_length", None)
+    _ctx_len = _cc_len if isinstance(_cc_len, int) and _cc_len > 0 else None
+    stable_parts, _soul_loaded = _identity_parts(agent, _ctx_len)
+    if agent.valid_tool_names:
+        stable_parts.append(_MINIMAL_TOOL_RULES)
+    stable_parts.extend(_alibaba_identity_part(agent))
+    stable_parts.extend(_auto_load_parts(agent))
+    stable_parts.append(_minimal_platform_hint(agent))
+    context_parts: list[str] = []
+    if system_message is not None:
+        context_parts.append(system_message)
+    context_parts.extend(_context_files_part(agent, _ctx_len, _soul_loaded))
+    volatile_parts: list[str] = [_skills_prompt(agent), *_memory_parts(agent)]
+    volatile_parts.extend(_plugin_section_blocks(_frozen_plugin_prompt_sections(agent), "after_memory"))
+    volatile_parts.append(_minimal_runtime_line(agent))
+    return {"stable": _join_tier(list(stable_parts)), "context": _join_tier(list(context_parts)), "volatile": _join_tier(list(volatile_parts))}
+
+
 def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) -> dict[str, str]:
     """Assemble the system prompt as three ordered cache tiers: ``stable`` (identity,
     guidance and the coding brief), ``context`` (caller ``system_message``, project
@@ -779,6 +843,8 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     timestamp line, runtime environment hints).  Worktree-dependent blocks follow project context so a
     shared context file can remain in the longest common prefix across worktrees.
     Never re-rendered mid-session."""
+    if getattr(agent, "_prompt_style", "standard") == "minimal":
+        return _build_minimal_system_prompt_parts(agent, system_message=system_message)
     # Model context window scales the context-file caps; stable per conversation.
     _cc_len = getattr(getattr(agent, "context_compressor", None), "context_length", None)
     _ctx_len = _cc_len if isinstance(_cc_len, int) and _cc_len > 0 else None
@@ -834,7 +900,7 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
         # Embedder hints are prose too; reserve the delimiter for the renderer.
         environment_hints = environment_hints.replace(_pb.RUNTIME_ENVIRONMENT_HEADING, "> " + _pb.RUNTIME_ENVIRONMENT_HEADING)
         volatile_parts.append(f"{_pb.RUNTIME_ENVIRONMENT_HEADING}\n\n{environment_hints}\n\n{_pb.RUNTIME_ENVIRONMENT_END}")
-    return {"stable": _join_tier(stable_parts), "context": _join_tier(context_parts), "volatile": _join_tier(volatile_parts)}
+    return {"stable": _join_tier(list(stable_parts)), "context": _join_tier(list(context_parts)), "volatile": _join_tier(list(volatile_parts))}
 
 
 def build_system_prompt(agent: Any, system_message: Optional[str] = None) -> str:

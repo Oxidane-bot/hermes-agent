@@ -1199,10 +1199,9 @@ def _apply_agent_section(agent, _agent_cfg):
     agent.budget_warning_ratio = normalize_budget_warning_ratio(
         _agent_section.get("budget_warning_ratio")
     )
-    # Both: "auto" (model-list match), true, false, or list of model substrings; independent
-    # of each other (gates in agent/system_prompt.py).
-    agent._tool_use_enforcement = _agent_section.get("tool_use_enforcement", "auto")
-    agent._execution_guidance = _agent_section.get("execution_guidance", "auto")
+    # "auto" (model-list match), true, false, or model-name substrings (gates in agent/system_prompt.py).
+    agent._tool_use_enforcement, agent._execution_guidance = _agent_section.get("tool_use_enforcement", "auto"), _agent_section.get("execution_guidance", "auto")
+    agent._prompt_style = str(_agent_section.get("prompt_style", "standard") or "standard").strip().lower()
 
     # Wall-clock run budget from config — only when the constructor arg was not given.
     if agent.run_budget_seconds is None:
