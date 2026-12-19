@@ -313,18 +313,22 @@ def _tool_guidance_block(agent: Any) -> Optional[str]:
     return " ".join(g for g in tool_guidance if g) or None
 
 
-def _skills_prompt(agent: Any) -> str:
+def _skills_prompt(agent: Any, *, calm_header: bool = False) -> str:
     """Skills index (empty without skills tools).  Focus mode demotes non-coding
     categories to names-only — never hidden, every name stays visible."""
     if not any(name in agent.valid_tool_names for name in ['skills_list', 'skill_view', 'skill_manage']):
         return ""
     from tools import schemas as tool_schemas
-    avail_toolsets = {tool_schemas.get_toolset_for_tool(tool_name) for tool_name in agent.valid_tool_names} - {None, ""}
+    avail_toolsets = {ts for tool_name in agent.valid_tool_names if (ts := tool_schemas.get_toolset_for_tool(tool_name))}
     try:
         from agent.coding_context import coding_compact_skill_categories
         _compact_cats = coding_compact_skill_categories(platform=agent.platform, cwd=resolve_context_cwd())
     except Exception:
         _compact_cats = frozenset()
+    if calm_header:
+        return _pb.build_skills_system_prompt(available_tools=agent.valid_tool_names, available_toolsets=avail_toolsets,
+                                             compact_categories=_compact_cats or None, skills_dir_override=_agent_skills_dir(agent),
+                                             calm_header=True)
     return _pb.build_skills_system_prompt(available_tools=agent.valid_tool_names, available_toolsets=avail_toolsets,
                                          compact_categories=_compact_cats or None, skills_dir_override=_agent_skills_dir(agent))
 
@@ -829,7 +833,7 @@ def _build_minimal_system_prompt_parts(agent: Any, system_message: Optional[str]
     if system_message is not None:
         context_parts.append(system_message)
     context_parts.extend(_context_files_part(agent, _ctx_len, _soul_loaded))
-    volatile_parts: list[str] = [_skills_prompt(agent), *_memory_parts(agent)]
+    volatile_parts: list[str] = [_skills_prompt(agent, calm_header=True), *_memory_parts(agent)]
     volatile_parts.extend(_plugin_section_blocks(_frozen_plugin_prompt_sections(agent), "after_memory"))
     volatile_parts.append(_minimal_runtime_line(agent))
     return {"stable": _join_tier(list(stable_parts)), "context": _join_tier(list(context_parts)), "volatile": _join_tier(list(volatile_parts))}

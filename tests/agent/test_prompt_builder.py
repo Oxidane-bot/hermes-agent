@@ -297,6 +297,24 @@ class TestBuildSkillsSystemPrompt:
         full = build_skills_system_prompt()
         assert "Write threads" in full
 
+    def test_calm_header_keeps_descriptions_and_misses_cache_separately(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        d = tmp_path / "skills" / "tools" / "search"
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_text(
+            "---\nname: search\ndescription: Search the web\n---\n"
+        )
+        calm = build_skills_system_prompt(calm_header=True)
+        assert calm.startswith("Skills (call skill_view(name) only when a skill directly matches the task):\n")
+        assert "Search the web" in calm
+        assert "Err on the side of loading" not in calm
+        standard = build_skills_system_prompt()
+        assert standard.startswith("## Skills\n")
+        assert "Err on the side of loading" in standard
+        assert "Search the web" in standard
+
 
 
     def test_excludes_disabled_skills(self, monkeypatch, tmp_path):
